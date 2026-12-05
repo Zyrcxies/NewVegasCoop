@@ -76,6 +76,7 @@ namespace coop
             return out;
         }
         void Forget(uint32_t enemy) { m_enemies.erase(enemy); }
+        bool Has(uint32_t enemy) const { return m_enemies.count(enemy) != 0; }
         std::vector<uint32_t> Enemies() const
         {
             std::vector<uint32_t> out;

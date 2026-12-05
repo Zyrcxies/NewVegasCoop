@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 #include <exception>
 #include <windows.h>
 #include <dbghelp.h>
@@ -282,22 +283,59 @@ namespace
     std::atomic<bool> g_watchFrames{false};
     HANDLE g_gameThread = nullptr;
 
+    std::vector<HWND> g_untopped;
+    void LetGoOfMouse()
+    {
+        ClipCursor(nullptr);
+        EnumWindows([](HWND w, LPARAM) -> BOOL {
+            DWORD process = 0;
+            GetWindowThreadProcessId(w, &process);
+            if (process == GetCurrentProcessId() && IsWindowVisible(w) && (GetWindowLongA(w, GWL_EXSTYLE) & WS_EX_TOPMOST))
+            {
+                SetWindowPos(w, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                g_untopped.push_back(w);
+            }
+            return TRUE;
+        }, 0);
+    }
+    void PutBackOnTop()
+    {
+        for (HWND w : g_untopped)
+            if (IsWindow(w))
+                SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        g_untopped.clear();
+    }
+
     DWORD WINAPI FreezeWatch(void*)
     {
-        int reports = 0;
-        bool reported = false;
+        int reports = 0, thisFreeze = 0;
+        DWORD nextLook = 0;
+        bool letGo = false;
+        constexpr int kMaxReports = 5;
         for (;;)
         {
-            Sleep(1000);
+            Sleep(250);
             DWORD since = GetTickCount() - g_lastBeat.load();
-            if (since < 8000 || !g_watchFrames.load())
+            if (since > 6000 && g_watchFrames.load() && !letGo)
             {
-                reported = false;
+                LetGoOfMouse();
+                letGo = true;
+            }
+            else if (since < 2000 && letGo)
+            {
+                PutBackOnTop();
+                letGo = false;
+            }
+            if (since < 2000 || (!g_watchFrames.load() && since < 30000))
+            {
+                thisFreeze = 0;
+                nextLook = 0;
                 continue;
             }
-            if (reported || reports >= 5)
+            if (since < nextLook || thisFreeze >= 3 || reports >= kMaxReports)
                 continue;
-            reported = true;
+            nextLook = since + 1500;
+            ++thisFreeze;
             ++reports;
             CONTEXT c = {};
             c.ContextFlags = CONTEXT_FULL;
@@ -313,8 +351,8 @@ namespace
                 continue;
             char at[96];
             Describe(c.Eip, at, sizeof(at));
-            LOG_WARN("Freeze: the game has stopped for %lu s (a loading screen, or stuck); it's at %s",
-                static_cast<unsigned long>(since / 1000), at);
+            LOG_WARN("Freeze: the game has stopped for %.1f s (a loading screen, or stuck); it's at %s",
+                since / 1000.0, at);
             std::string line;
             char one[96];
             for (int i = 0; i < n; ++i)

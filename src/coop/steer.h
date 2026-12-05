@@ -29,6 +29,7 @@ namespace coop
             float wantVx, wantVy;
             float heading;
             uint32_t theirFlags;
+            bool legsAsTheirs = false;   // play the legs it plays (an NPC: we place it on its path anyway)
         };
 
         uint32_t Flags(const Input& in);
@@ -37,5 +38,6 @@ namespace coop
 
     private:
         bool m_moving = false, m_running = false;
+        uint32_t m_directions = 0;
     };
 }

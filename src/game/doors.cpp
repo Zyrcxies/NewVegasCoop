@@ -48,9 +48,78 @@ namespace game
         }
     }
 
+    void Doors::UpdateTerminals(coop::Coop& coop, uint32_t now, bool host)
+    {
+        if (!host)
+            for (uint32_t id : m_terminals)
+            {
+                net::TerminalState here;
+                auto known = m_terminalKnown.find(id);
+                if (known != m_terminalKnown.end() && ReadTerminal(LookupRef(id), here) && known->second != here)
+                {
+                    LOG_INFO("Terminals: we changed %08X (%s, lock %d); sent to the host", id,
+                        (here.state & 0x80) ? "hacked" : "not hacked", here.lock);
+                    known->second = here;
+                    m_terminalOwnUntil[id] = now + 3000;
+                    coop.SendTerminal(here);
+                }
+            }
+        for (const net::TerminalState& in : coop.TakeTerminals())
+        {
+            TESObjectREFR* ref = LookupRef(in.ref);
+            net::TerminalState here;
+            if (!ReadTerminal(ref, here))
+                continue;
+            if (!host)
+            {
+                if (auto own = m_terminalOwnUntil.find(in.ref); own != m_terminalOwnUntil.end() &&
+                    !coop::IsDue(now, own->second) && here != in)
+                    continue;
+                m_terminalKnown[in.ref] = in;
+            }
+            if (here != in)
+            {
+                WriteTerminal(ref, in);
+                ++m_terminalChanges;
+                LOG_INFO("Terminals: %08X set as in %s (%s, %d failed tries, lock %d)", in.ref,
+                    host ? "a friend's game" : "the host's game", (in.state & 0x80) ? "hacked" : "not hacked",
+                    in.state & 0x7F, in.lock);
+            }
+        }
+        bool resend = host && coop::IsDue(now, m_nextTerminalResend);
+        if (resend)
+            m_nextTerminalResend = now + 10000;
+        for (uint32_t id : m_terminals)
+        {
+            net::TerminalState here;
+            if (!ReadTerminal(LookupRef(id), here))
+                continue;
+            auto known = m_terminalKnown.find(id);
+            if (host)
+            {
+                if (known == m_terminalKnown.end() || known->second != here || resend)
+                {
+                    if (known != m_terminalKnown.end() && known->second != here)
+                        LOG_INFO("Terminals: %08X changed here (%s, lock %d); sent to the friends", id,
+                            (here.state & 0x80) ? "hacked" : "not hacked", here.lock);
+                    m_terminalKnown[id] = here;
+                    coop.SendTerminal(here);
+                }
+            }
+        }
+        if (m_terminalKnown.size() > 1024)
+        {
+            m_terminalKnown.clear();
+            m_terminalOwnUntil.clear();
+        }
+    }
+
     void Doors::Forget()
     {
         m_refs.clear();
+        m_terminals.clear();
+        m_terminalKnown.clear();
+        m_terminalOwnUntil.clear();
         m_cell = nullptr;
         m_nextList = 0;
     }
@@ -91,6 +160,12 @@ namespace game
             for (TESObjectREFR* b : boxes)
                 if (ReadDoor(b).open)
                     m_refs.push_back(RefId(b));
+            std::vector<TESObjectREFR*> terminals;
+            TerminalsNear(terminals, LoadedReach(), host);
+            m_terminals.clear();
+            for (TESObjectREFR* t : terminals)
+                if (net::IsDoorRef(RefId(t)))
+                    m_terminals.push_back(RefId(t));
             m_cell = player->parentCell;
             m_nextList = now + kListMs;
             m_listMs += MsSince(start);
@@ -115,6 +190,7 @@ namespace game
             d.nearMe = dx * dx + dy * dy + dz * dz < kMyReach * kMyReach;
             local.push_back(d);
         }
+        UpdateTerminals(coop, now, host);
         if (host)
         {
             std::vector<net::DoorState> states;

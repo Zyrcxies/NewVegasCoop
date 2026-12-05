@@ -43,10 +43,14 @@ namespace game
         }
 
         static void LabRun(uint32_t info, bool onEnd, uint32_t speaker);
+        bool RefuseBusyTalk(TESObjectREFR* target);
+        void HookBusyTalk();
         static void LabOwnActivate();
         void Line(void* info, uint32_t onEnd, TESObjectREFR* speaker);
 
     private:
+        bool m_busyHooked = false;
+        uint32_t m_serviceNpc = 0;
         void RunForFriend(uint8_t player, const net::DialogueLine& line);
         void Subtitles(bool talking, TESObjectREFR* partner, uint32_t now);
         uint32_t HostRef(TESObjectREFR* ref) const;
@@ -69,6 +73,7 @@ namespace game
         uint32_t m_thread = 0;
         bool m_replaying = false;
         uint32_t m_lastActivate = 0;
+        uint32_t m_lastUpdateAt = 0;
         uint32_t m_openSince = 0;
         bool m_ours = false;
         bool m_leaving = false;
@@ -76,6 +81,7 @@ namespace game
         bool m_closed = false;
         bool m_afterOurs = false;
         uint32_t m_companionAsk = 0, m_talkAllowed = 0, m_talkAllowedUntil = 0;
+        uint32_t m_barterWith = 0, m_barterAt = 0;
         uint8_t m_lastFriendLine = 0;
         uint32_t m_lastFriendLineAt = 0;
         bool m_reportedTalking = false;

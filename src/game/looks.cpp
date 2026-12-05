@@ -180,9 +180,18 @@ namespace game
         bool s_toneWas = false;
     }
 
+    namespace
+    {
+        uint32_t s_remakeHeldUntil = 0;
+        bool s_remakesOn = true;
+    }
+    void HoldFaceRemakes(uint32_t until) { s_remakeHeldUntil = until; }
+    void SetFaceRemakes(bool on) { s_remakesOn = on; }
+
     bool RemakeFace(TESObjectREFR* standIn)
     {
-        if (!standIn || !standIn->GetNiNode())
+        if (!standIn || !standIn->GetNiNode() || !s_remakesOn || InLoadingScreen() ||
+            !coop::IsDue(GetTickCount(), s_remakeHeldUntil))
             return false;
         bool& egt = *reinterpret_cast<bool*>(addr::kLoadFaceGenEgt);
         if (!s_toneFrames)

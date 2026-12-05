@@ -49,6 +49,8 @@ namespace coop
     QuestNews CompareQuest(const net::QuestState& before, const net::QuestState& after);
 
     bool IsGameFile(const std::string& name);
+    bool IsSharedGlobal(uint32_t formId, const std::string& editorId, bool constant,
+        const std::vector<std::string>& loadOrder);
     bool FromGameFile(uint32_t formId, const std::vector<std::string>& loadOrder);
     bool IsPerPlayerQuest(uint32_t formId, const std::vector<std::string>& loadOrder);
     bool HostRunsQuestsOf(uint32_t formId, const std::vector<std::string>& loadOrder,

@@ -33,6 +33,7 @@ namespace coop
             std::string text;
             uint32_t id;
             float alpha;
+            bool mine = false;
         };
 
         void Configure(size_t maxLines, uint32_t lineMs)
@@ -43,11 +44,11 @@ namespace coop
                 m_lines.pop_front();
         }
 
-        void Add(std::string line, uint32_t now)
+        void Add(std::string line, uint32_t now, bool mine = false)
         {
             if (++m_lastId == 0)
                 m_lastId = 1;
-            m_lines.push_back({std::move(line), m_lastId, now + m_lineMs});
+            m_lines.push_back({std::move(line), m_lastId, now + m_lineMs, mine});
             while (m_lines.size() > m_maxLines)
                 m_lines.pop_front();
         }
@@ -60,7 +61,7 @@ namespace coop
             for (const Line& l : m_lines)
             {
                 uint32_t left = l.until - now;
-                shown.push_back({l.text, l.id, left >= kFadeMs ? 1.0f : static_cast<float>(left) / kFadeMs});
+                shown.push_back({l.text, l.id, left >= kFadeMs ? 1.0f : static_cast<float>(left) / kFadeMs, l.mine});
             }
             return shown;
         }
@@ -68,7 +69,7 @@ namespace coop
         void Clear() { m_lines.clear(); }
 
     private:
-        struct Line { std::string text; uint32_t id, until; };
+        struct Line { std::string text; uint32_t id, until; bool mine = false; };
         std::deque<Line> m_lines;
         size_t m_maxLines = 4;
         uint32_t m_lineMs = 15000;

@@ -52,7 +52,11 @@ struct Config
     int feedSeconds = 8;
     bool coopBalanced = false;
     bool friendlyFire = false;
+    int travelMode = 0;
+    int travelKey = 36;
+    int travelSeconds = 20;
     bool farAreas = true;
+    bool playersCollide = false;
     bool askMode = true;
     bool askHardcore = true;
     std::vector<std::string> patches;
@@ -79,6 +83,7 @@ struct Config
     bool skipDlcPopups = true;
     bool farCells = true;
     bool labChannel = false;
+    bool faceTone = true;
     net::FakeLag fakeLag;
     bool lanCoop = false;
     bool ipHosting = false;

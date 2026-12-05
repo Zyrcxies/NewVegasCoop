@@ -12,14 +12,26 @@
 
 namespace coop
 {
-    constexpr float kItemMoveDistance = 32;
-    constexpr float kItemTurnAngle = 0.35f;
+    constexpr float kItemMoveDistance = 6;
+    constexpr float kItemTurnAngle = 0.12f;
+    constexpr float kItemExact = 0.25f;
+    constexpr float kItemExactTurn = 0.005f;
+    constexpr uint32_t kReleasedMs = 2500;
+    constexpr float kItemPushed = 0.5f;
+    constexpr float kItemPushedTurn = 0.01f;
+    constexpr float kItemPushMax = 300;
     constexpr float kItemNudge = 2;
     constexpr float kItemNudgeAngle = 0.03f;
     constexpr uint32_t kOwnItemMs = 2000;
     constexpr uint32_t kHeldResendMs = 2000;
     constexpr uint32_t kHostItemStaleMs = 7000;
     constexpr size_t kMaxKnownItems = 4000;
+    constexpr int kDropMaxLooks = 8;
+    constexpr uint32_t kDropSoonestMs = 100;
+    constexpr uint32_t kDropLongestMs = 4000;
+    constexpr float kCopyLift = 6;
+    constexpr int kAdoptLooks = 80;
+    constexpr float kAdoptRange = 96;
 
     struct LocalItem
     {
@@ -38,6 +50,7 @@ namespace coop
         bool parentOn = false;
         uint8_t health = net::kNoCondition;
         uint8_t mods = 0;
+        bool gliding = false;
     };
 
     struct ItemPose
@@ -65,6 +78,8 @@ namespace coop
         std::vector<net::ItemDrop> drops;
         std::vector<net::ItemMove> moved;
         std::vector<Disagreement> differ;
+        struct Adopted { uint32_t hostRef, ourRef; };
+        std::vector<Adopted> adopted;
     };
 
     class FriendItems
@@ -78,6 +93,11 @@ namespace coop
         uint32_t HostRefOf(uint32_t ourRef) const;
         void Clear();
         size_t Copies() const { return m_copies.size(); }
+        uint32_t OurCopyOf(uint32_t hostRef) const
+        {
+            auto it = m_copies.find(hostRef);
+            return it == m_copies.end() ? 0 : it->second;
+        }
 
     private:
         std::map<uint32_t, net::ItemState> m_host;
@@ -93,7 +113,14 @@ namespace coop
         std::map<uint32_t, Own> m_own;
         std::set<uint32_t> m_holding;
         std::map<uint32_t, uint32_t> m_followed;
+        std::map<uint32_t, uint32_t> m_released;
+        std::map<uint32_t, ItemPose> m_hostPrev;
         std::set<uint32_t> m_dropped;
+        struct PendingDrop { int looks = 0; uint32_t firstAt = 0; };
+        std::map<uint32_t, PendingDrop> m_pendingDrops;
+        struct Awaiting { uint32_t base = 0; int32_t count = 0; ItemPose pose; int looks = 0; };
+        std::map<uint32_t, Awaiting> m_awaiting;
+        std::map<uint32_t, Awaiting> m_takenEarly;
         std::set<uint32_t> m_removed;
         std::set<uint32_t> m_taken;
         std::set<uint32_t> m_switchedOn;

@@ -29,4 +29,5 @@ namespace game
         uint32_t m_secondStart = 0, m_linesThisSecond = 0;
         bool m_lost = false;
     };
+    uint32_t PlayingIdle(TESObjectREFR* ref);   // the special animation it plays now (0: none)
 }

@@ -95,6 +95,7 @@ namespace game
         FillSlotFn g_fillSlot = nullptr;
         uint32_t g_nextLook = 0;
         bool g_keepIndoors = true;
+        bool g_attachingIndoors = false;   // our attach while indoors: the interior keeps its portal graph
 
         bool TakeOutOfBuffer(void* cell)
         {
@@ -193,7 +194,9 @@ namespace game
             return why = "no scene root", false;
         {
             HavokHold hold;
+            g_attachingIndoors = indoors;
             reinterpret_cast<void(__thiscall*)(void*, void*)>(layout::kCellAttachStart)(cell, root);
+            g_attachingIndoors = false;
             if (StateOf(cell) == 5)
             {
                 reinterpret_cast<void(__thiscall*)(void*, bool)>(layout::kCellAttachFinish)(cell, true);
@@ -283,9 +286,17 @@ namespace game
         return text;
     }
 
+    uint32_t g_menuQuietUntil = 0;
+    bool MenuQuiet(uint32_t now)
+    {
+        if (InMenuMode())
+            g_menuQuietUntil = now + 3000;
+        return static_cast<int32_t>(now - g_menuQuietUntil) < 0;
+    }
+
     void UpdateFarCells(uint32_t now)
     {
-        if (g_ours.empty() || static_cast<int32_t>(now - g_nextLook) < 0)
+        if (g_ours.empty() || static_cast<int32_t>(now - g_nextLook) < 0 || MenuQuiet(now))
             return;
         g_nextLook = now + 1000;
         for (auto it = g_ours.begin(); it != g_ours.end();)
@@ -376,7 +387,7 @@ namespace game
 
     void UpdateFarArea(bool hosting, const std::vector<coop::FriendCell>& friends, uint32_t usedMb, uint32_t now)
     {
-        if (static_cast<int32_t>(now - g_nextAreaLook) < 0)
+        if (static_cast<int32_t>(now - g_nextAreaLook) < 0 || MenuQuiet(now))
             return;
         g_nextAreaLook = now + 500;
         for (auto it = g_area.begin(); it != g_area.end();)
@@ -440,32 +451,56 @@ namespace game
             }
             g_fillSlot(tes, gridX, gridY, cellX, cellY);
         }
+
+        using SetGraphFn = void(__thiscall*)(void* sceneNode, void* graph);
+        SetGraphFn g_setGraph = nullptr;
+
+        // an outdoor cell attached while we're indoors would replace the scene's portal graph and drop the
+        // interior's lights
+        void __fastcall SetGraphHook(void* sceneNode, void*, void* graph)
+        {
+            if (!g_attachingIndoors)
+                g_setGraph(sceneNode, graph);
+        }
+
+        bool PatchCall(uintptr_t at, const void* to, uintptr_t expected, void*& original, const char* what)
+        {
+            auto* p = reinterpret_cast<uint8_t*>(at);
+            if (p[0] != 0xE8)
+            {
+                LOG_ERROR("Far cells: %s at %08X isn't as expected (%02X)", what, static_cast<uint32_t>(at), p[0]);
+                return false;
+            }
+            int32_t rel;
+            std::memcpy(&rel, p + 1, 4);
+            DWORD old;
+            if (!VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old))
+                return false;
+            original = reinterpret_cast<void*>(at + 5 + rel);
+            int32_t ours = static_cast<int32_t>(reinterpret_cast<uintptr_t>(to) - (at + 5));
+            std::memcpy(p + 1, &ours, 4);
+            VirtualProtect(p, 5, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), p, 5);
+            if (reinterpret_cast<uintptr_t>(original) != expected)
+                LOG_INFO("Far cells: another plugin hooks %s too; ours goes first and passes on", what);
+            return true;
+        }
     }
 
     bool InstallFarCellGuard()
     {
         if (g_fillSlot)
             return true;
-        auto* p = reinterpret_cast<uint8_t*>(layout::kTesFillGridSlotCall);
-        if (p[0] != 0xE8)
-        {
-            LOG_ERROR("Far cells: the grid's slot call at %08X isn't as expected (%02X); no far cells",
-                static_cast<uint32_t>(layout::kTesFillGridSlotCall), p[0]);
+        void* graph = nullptr;
+        if (!PatchCall(layout::kCellAttachPortalGraphCall, reinterpret_cast<const void*>(&SetGraphHook),
+                layout::kSetPortalGraph, graph, "the cell attach's portal graph call"))
             return false;
-        }
-        int32_t rel;
-        std::memcpy(&rel, p + 1, 4);
-        FillSlotFn original = reinterpret_cast<FillSlotFn>(layout::kTesFillGridSlotCall + 5 + rel);
-        DWORD old;
-        if (!VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old))
+        g_setGraph = reinterpret_cast<SetGraphFn>(graph);
+        void* fill = nullptr;
+        if (!PatchCall(layout::kTesFillGridSlotCall, reinterpret_cast<const void*>(&FillSlotHook),
+                layout::kTesFillGridSlot, fill, "the grid's slot call"))
             return false;
-        g_fillSlot = original;
-        int32_t ours = static_cast<int32_t>(reinterpret_cast<uintptr_t>(&FillSlotHook) - (layout::kTesFillGridSlotCall + 5));
-        std::memcpy(p + 1, &ours, 4);
-        VirtualProtect(p, 5, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), p, 5);
-        if (reinterpret_cast<uintptr_t>(original) != layout::kTesFillGridSlot)
-            LOG_INFO("Far cells: another plugin hooks the grid's slot call too; ours goes first and passes on");
+        g_fillSlot = reinterpret_cast<FillSlotFn>(fill);
         return true;
     }
 }

@@ -21,6 +21,7 @@ namespace game
     bool IsFarInterior(uint32_t space);
     std::vector<const TESObjectCELL*> FarInteriorCells();
     uint32_t FarInteriorsChanged();
+    void StepFarInteriors();
     void UpdateFarInteriors(bool hosting, const std::vector<coop::FriendPlace>& friends, uint32_t usedMb, uint32_t now);
     bool InstallFarInteriorGuard();
     bool InstallEnterGuard();

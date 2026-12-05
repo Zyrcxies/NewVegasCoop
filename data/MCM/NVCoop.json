@@ -6,9 +6,171 @@
 	"minMCMVersion": 1.0,
 	"minModVersion": 1.0,
 	"submenus": {
-		"0": {
-			"listTitle": "Settings",
+		"1": {
+			"listTitle": "General",
 			"pageTitle": "New Vegas Co-op",
+			"columns": 1,
+			"enable": 1,
+			"options": {
+				"1": {
+					"title": "New Game",
+					"enable": 1,
+					"type": 0
+				},
+				"2": {
+					"title": "Skip DLC Intro Popups",
+					"type": 5,
+					"enable": 1,
+					"mouse": "The DLCs' and Courier's Stash packs' boxes when you leave Doc Mitchell's house aren't shown (you still get everything)",
+					"vars": [
+						{
+							"configINI": "Settings:bSkipDlcPopups",
+							"default": 1
+						}
+					]
+				},
+				"3": {
+					"title": "World",
+					"enable": 1,
+					"type": 0
+				},
+				"4": {
+					"title": "Synced Radio",
+					"type": 5,
+					"enable": 1,
+					"mouse": "Your radios and Pip-Boy play the host's stations, in step with the host",
+					"vars": [
+						{
+							"configINI": "Settings:bSyncRadio",
+							"default": 1
+						}
+					]
+				},
+				"5": {
+					"title": "Desync Notices",
+					"type": 5,
+					"enable": 1,
+					"mouse": "A corner message when your game and another player's disagree for a while",
+					"vars": [
+						{
+							"configINI": "Settings:bDesyncNotices",
+							"default": 1
+						}
+					]
+				},
+				"6": {
+					"title": "Display",
+					"enable": 1,
+					"type": 0
+				},
+				"7": {
+					"title": "Field of View",
+					"type": 2,
+					"enable": 1,
+					"mouse": "How wide you see the world (0: the game's own, 75). Your hands and weapon stay as they are",
+					"vars": [
+						{
+							"configINI": "Settings:iFieldOfView",
+							"default": 0
+						}
+					],
+					"scale": {
+						"valueDecimal": 0,
+						"valueIncrement": 5,
+						"valueMin": 0,
+						"valueMax": 120
+					}
+				},
+				"8": {
+					"title": "Friend Markers",
+					"type": 5,
+					"enable": 1,
+					"mouse": "A chevron and the name over each friend, so you can find them",
+					"vars": [
+						{
+							"configINI": "Settings:bFriendMarkers",
+							"default": 1
+						}
+					]
+				},
+				"9": {
+					"title": "Joining by IP",
+					"enable": 1,
+					"type": 0
+				},
+				"10": {
+					"title": "Show My Address",
+					"type": 5,
+					"enable": 1,
+					"mouse": "Switch on to see this PC's addresses for friends joining by IP (only you see them; off and on again to see them again)",
+					"vars": [
+						{
+							"configINI": "Settings:bShowAddress",
+							"default": 0
+						}
+					]
+				},
+				"11": {
+					"title": "Travel",
+					"enable": 1,
+					"type": 0
+				},
+				"12": {
+					"title": "When Another Player Travels",
+					"type": 1,
+					"enable": 1,
+					"mouse": "A notice: a message in the corner, press the key below to go with them (or carry on where you are). Always go: you're taken along. Off: you stay where you are, no notice",
+					"vars": [
+						{
+							"configINI": "Settings:iTravelMode",
+							"default": 0
+						}
+					],
+					"strings": [
+						"A notice (press the key to go)",
+						"Always go with them",
+						"Off (stay where you are)"
+					]
+				},
+				"13": {
+					"title": "Go With Them Key",
+					"type": 3,
+					"enable": 1,
+					"mouse": "Press it while the notice is up to go where they went",
+					"vars": [
+						{
+							"configINI": "Settings:iTravelKey",
+							"default": 36
+						}
+					],
+					"keybind": {
+						"type": 0
+					}
+				},
+				"14": {
+					"title": "Notice Time",
+					"type": 2,
+					"enable": 1,
+					"mouse": "How long after they travel the key still takes you there",
+					"vars": [
+						{
+							"configINI": "Settings:iTravelSeconds",
+							"default": 20
+						}
+					],
+					"scale": {
+						"valueDecimal": 0,
+						"valueIncrement": 5,
+						"valueMin": 5,
+						"valueMax": 60,
+						"suffix": " s"
+					}
+				}
+			}
+		},
+		"2": {
+			"listTitle": "Chat & Voice",
+			"pageTitle": "Chat & Voice",
 			"columns": 1,
 			"enable": 1,
 			"options": {
@@ -247,111 +409,16 @@
 							"default": 1
 						}
 					]
-				},
-				"18": {
-					"title": "New Game",
-					"enable": 1,
-					"type": 0
-				},
-				"19": {
-					"title": "Skip DLC Intro Popups",
-					"type": 5,
-					"enable": 1,
-					"mouse": "The DLCs' and Courier's Stash packs' boxes when you leave Doc Mitchell's house aren't shown (you still get everything)",
-					"vars": [
-						{
-							"configINI": "Settings:bSkipDlcPopups",
-							"default": 1
-						}
-					]
-				},
-				"20": {
-					"title": "World",
-					"enable": 1,
-					"type": 0
-				},
-				"21": {
-					"title": "Synced Radio",
-					"type": 5,
-					"enable": 1,
-					"mouse": "Your radios and Pip-Boy play the host's stations, in step with the host",
-					"vars": [
-						{
-							"configINI": "Settings:bSyncRadio",
-							"default": 1
-						}
-					]
-				},
-				"22": {
-					"title": "Desync Notices",
-					"type": 5,
-					"enable": 1,
-					"mouse": "A corner message when your game and another player's disagree for a while",
-					"vars": [
-						{
-							"configINI": "Settings:bDesyncNotices",
-							"default": 1
-						}
-					]
-				},
-				"23": {
-					"title": "Display",
-					"enable": 1,
-					"type": 0
-				},
-				"25": {
-					"title": "Friend Markers",
-					"type": 5,
-					"enable": 1,
-					"mouse": "A chevron and the name over each friend, so you can find them",
-					"vars": [
-						{
-							"configINI": "Settings:bFriendMarkers",
-							"default": 1
-						}
-					]
-				},
-				"24": {
-					"title": "Field of View",
-					"type": 2,
-					"enable": 1,
-					"mouse": "How wide you see the world (0: the game's own, 75). Your hands and weapon stay as they are",
-					"vars": [
-						{
-							"configINI": "Settings:iFieldOfView",
-							"default": 0
-						}
-					],
-					"scale": {
-						"valueDecimal": 0,
-						"valueIncrement": 5,
-						"valueMin": 0,
-						"valueMax": 120
-					}
-				},
-				"26": {
-					"title": "Joining by IP",
-					"enable": 1,
-					"type": 0
-				},
-				"27": {
-					"title": "Show My Address",
-					"type": 5,
-					"enable": 1,
-					"mouse": "Switch on to see this PC's addresses for friends joining by IP (only you see them; off and on again to see them again)",
-					"vars": [
-						{
-							"configINI": "Settings:bShowAddress",
-							"default": 0
-						}
-					]
-				},
-				"28": {
-					"title": "Co-op Settings (the host's count for everyone)",
-					"enable": 1,
-					"type": 0
-				},
-				"29": {
+				}
+			}
+		},
+		"3": {
+			"listTitle": "Co-op Settings",
+			"pageTitle": "Co-op Settings (the host's count for everyone)",
+			"columns": 1,
+			"enable": 1,
+			"options": {
+				"1": {
 					"title": "Co-op Balanced",
 					"type": 5,
 					"enable": 1,
@@ -363,7 +430,7 @@
 						}
 					]
 				},
-				"30": {
+				"2": {
 					"title": "Friendly Fire",
 					"type": 5,
 					"enable": 1,
@@ -375,7 +442,7 @@
 						}
 					]
 				},
-				"31": {
+				"3": {
 					"title": "Areas Around Far Friends",
 					"type": 5,
 					"enable": 1,
@@ -386,10 +453,22 @@
 							"default": 1
 						}
 					]
+				},
+				"4": {
+					"title": "Players Collide",
+					"type": 5,
+					"enable": 1,
+					"mouse": "Players block each other like a wall. Off (default): players walk through each other, and nobody gets pushed",
+					"vars": [
+						{
+							"configINI": "Settings:bPlayersCollide",
+							"default": 0
+						}
+					]
 				}
 			}
 		},
-		"1": {
+		"4": {
 			"listTitle": "Conversations",
 			"pageTitle": "Nearby Conversations",
 			"columns": 1,
@@ -713,7 +792,7 @@
 				}
 			}
 		},
-		"2": {
+		"5": {
 			"listTitle": "Chat History",
 			"pageTitle": "Chat History and Party Events",
 			"columns": 1,
@@ -942,7 +1021,7 @@
 				}
 			}
 		},
-		"3": {
+		"6": {
 			"listTitle": "Pings",
 			"pageTitle": "Pings",
 			"columns": 1,
