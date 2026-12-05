@@ -1,6 +1,7 @@
 // New Vegas Co-op by Zyrcxies (https://github.com/Zyrcxies/NewVegasCoop). Reusing this code? See LICENSE: credit and the same license are required.
 
 #include "game/items.h"
+#include "game/ragdoll.h"
 
 #include "coop/clock.h"
 #include "game/addresses.h"
@@ -27,11 +28,16 @@ namespace game
             return cell->worldSpace ? cell->worldSpace->refID : cell->refID;
         }
 
-        constexpr uint32_t kLookMs = 500;
+        constexpr uint32_t kLookMs = 150;
+        constexpr uint32_t kFastLookMs = 50;
+        constexpr uint32_t kFastForMs = 1500;
+        constexpr float kMovedAtLeast = 1.0f;
         constexpr float kMyReach = 300;
         constexpr float kMyPushReach = 600;
         constexpr uint32_t kGlideMs = 450;
-        constexpr uint32_t kStayMs = 700;
+        constexpr uint32_t kShortestGlideMs = 60;
+        constexpr uint32_t kArrivalMs = 3000;
+        constexpr uint32_t kStayMs = 1500;
         constexpr uint32_t kHeldStayMs = 10000;
         constexpr uint32_t kSettleMs = 1500;
         constexpr size_t kMaxGlides = 16;
@@ -74,15 +80,35 @@ namespace game
             return;
         }
         bool host = coop.GetRole() == coop::Role::Host;
+        for (uint32_t hostRef : coop.TakeGrabsByOthers())
+        {
+            uint32_t ours = coop.ItemOurRef(hostRef);
+            if (ours && ours == GrabbedItem())
+            {
+                LetGoOfGrab();
+                m_grabbed = 0;
+                LOG_INFO("Items: the other player grabbed %08X from us (last grab wins); we let go", ours);
+            }
+            if (TESObjectREFR* ref = ours ? LookupRef(ours) : nullptr)
+                GlideTo(ours, PoseOf(ReadWorldItem(ref)), true, now, "the other player (grabbed it)");
+        }
         if (host)
             HostApply(coop, now);
         Glides(now);
-        if (!coop::IsDue(now, m_nextLook))
-            return;
-        m_nextLook = now + kLookMs;
         TESObjectREFR* player = Player();
         if (!player || !player->parentCell)
             return;
+        TESObjectCELL* cell = player->parentCell;
+        uint32_t place = cell->worldSpace ? cell->worldSpace->refID : cell->refID;
+        if (place != m_place)
+        {
+            m_place = place;
+            m_arrivedAt = now ? now : 1;
+            m_nextLook = now;
+        }
+        if (!coop::IsDue(now, m_nextLook))
+            return;
+        m_nextLook = now + (static_cast<int32_t>(m_fastUntil - now) > 0 ? kFastLookMs : kLookMs);
 
         LARGE_INTEGER start, end, freq;
         QueryPerformanceCounter(&start);
@@ -94,6 +120,8 @@ namespace game
             if (grabbed)
                 LOG_DEBUG("Items: our player carries %08X", grabbed);
         }
+        if (grabbed && grabbed != m_grabbed)
+            coop.SendItemGrab(coop.ItemHostRef(grabbed));
         m_grabbed = grabbed;
         std::vector<TESObjectREFR*> refs, movables;
         const float range = LoadedReach();
@@ -102,6 +130,23 @@ namespace game
         MovablesNear(movables, range, host);
         refs.insert(refs.end(), movables.begin(), movables.end());
         m_near = static_cast<uint32_t>(refs.size());
+        {
+            std::map<uint32_t, coop::ItemPose> poses;
+            bool moved = grabbed != 0;
+            for (TESObjectREFR* ref : refs)
+            {
+                WorldItem w = ReadWorldItem(ref);
+                coop::ItemPose pose = PoseOf(w);
+                uint32_t id = RefId(ref);
+                auto was = m_lastPoses.find(id);
+                if (was == m_lastPoses.end() || pose.Differs(was->second, kMovedAtLeast, 0.02f))
+                    moved = true;
+                poses.emplace(id, pose);
+            }
+            m_lastPoses = std::move(poses);
+            if (moved || !m_glides.empty())
+                m_fastUntil = now + kFastForMs;
+        }
         if (host)
         {
             std::vector<net::ItemState> states;
@@ -141,6 +186,7 @@ namespace game
                 Condition c = ItemCondition(refs[i]);
                 local.back().health = c.health;
                 local.back().mods = c.mods;
+                local.back().gliding = m_glides.count(id) != 0;
                 if (TESObjectREFR* parent = TopEnableParent(refs[i]))
                 {
                     local.back().parent = RefId(parent);
@@ -154,7 +200,10 @@ namespace game
             m_area = area;
             for (const net::ItemState& h : actions.make)
             {
-                TESObjectREFR* made = PlaceItem(h.base, h.count, h.x, h.y, h.z, h.health, h.mods);
+                TESObjectREFR* made = PlaceItem(h.base, h.count, h.x, h.y, h.z + (h.held ? 0 : coop::kCopyLift),
+                    h.health, h.mods);
+                if (made)
+                    MoveItem(made, h.x, h.y, h.z + (h.held ? 0 : coop::kCopyLift), h.rx, h.ry, h.rz);
                 coop.ItemMade(h.ref, made ? RefId(made) : 0);
                 if (made && !net::IsMadeWhilePlaying(h.ref))
                     LOG_DEBUG("Items: %08X was picked up in our save but is there in the host's game: a copy (%08X) "
@@ -170,6 +219,9 @@ namespace game
                 else
                     LOG_WARN("Items: couldn't place a copy of the host's %08X (%d of %08X)", h.ref, h.count, h.base);
             }
+            for (const coop::ItemActions::Adopted& a : actions.adopted)
+                LOG_DEBUG("Items: our dropped %08X is now the copy of the host's %08X (left where it lies)",
+                    a.ourRef, a.hostRef);
             for (uint32_t id : actions.remove)
             {
                 RemoveWorldItem(LookupRef(id));
@@ -255,6 +307,8 @@ namespace game
                 LOG_DEBUG("Items: %s's drop (%08X) put in the interior we run for them, %08X",
                     coop.NameOf(d.playerId).c_str(), RefId(placed), drop.space);
             }
+            else if (placed)
+                MoveItem(placed, drop.x, drop.y, drop.z, drop.rx, drop.ry, drop.rz);
             if (placed)
             {
                 ++m_drops;
@@ -292,10 +346,17 @@ namespace game
         if (!ref)
             return;
         bool fresh = m_glides.find(id) == m_glides.end();
+        if (fresh && !held && !PoseOf(ReadWorldItem(ref)).Differs(to, coop::kItemExact, coop::kItemExactTurn))
+            return;
         TESObjectREFR* player = Player();
         float dx = player ? to.x - player->posX : 0, dy = player ? to.y - player->posY : 0;
-        if (fresh && (!Is3DLoaded(ref) || m_glides.size() >= kMaxGlides || dx * dx + dy * dy > kGlideRange * kGlideRange))
+        bool arriving = m_arrivedAt && now - m_arrivedAt < kArrivalMs;
+        if (fresh && (!Is3DLoaded(ref) || m_glides.size() >= kMaxGlides || dx * dx + dy * dy > kGlideRange * kGlideRange ||
+            (arriving && !held)))
         {
+            if (arriving)
+                LOG_DEBUG("Items: %08X put at %s's place as we arrive (%.0f, %.0f, %.0f; was at %s)", id, whose, to.x,
+                    to.y, to.z, Where(ref).c_str());
             MoveTo(ref, to);
             m_settling[id] = now;
             return;
@@ -304,6 +365,8 @@ namespace game
             LOG_DEBUG("Items: %08X goes from %s to %s's place (%.0f, %.0f, %.0f%s)", id, Where(ref).c_str(), whose,
                 to.x, to.y, to.z, held ? ", carried" : "");
         Glide& g = m_glides[id];
+        uint32_t gap = g.startedAt ? now - g.startedAt : kGlideMs;
+        g.length = gap < kShortestGlideMs ? kShortestGlideMs : gap > kGlideMs ? kGlideMs : gap;
         g.from = PoseOf(ReadWorldItem(ref));
         g.to = to;
         g.startedAt = now;
@@ -319,7 +382,7 @@ namespace game
             const Glide& g = it->second;
             uint32_t age = now - g.startedAt;
             if (!ref || !IsThere(ReadWorldItem(ref)) || it->first == grabbed ||
-                age > kGlideMs + (g.held ? kHeldStayMs : kStayMs))
+                age > g.length + (g.held ? kHeldStayMs : kStayMs))
             {
                 if (ref)
                     LOG_DEBUG("Items: %08X left at %s%s", it->first, Where(ref).c_str(),
@@ -328,7 +391,8 @@ namespace game
                 it = m_glides.erase(it);
                 continue;
             }
-            MoveTo(ref, Between(g.from, g.to, age >= kGlideMs ? 1.f : static_cast<float>(age) / kGlideMs));
+            MoveTo(ref, Between(g.from, g.to, age >= g.length ? 1.f : static_cast<float>(age) / g.length));
+            RestBodies(ref);
             ++it;
         }
         for (auto it = m_settling.begin(); it != m_settling.end();)

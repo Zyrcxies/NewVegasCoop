@@ -76,9 +76,9 @@ namespace coop
     constexpr size_t kMaxQueuedQuests = 4096;
     constexpr size_t kMaxQueuedMarkers = 4096;
     constexpr uint32_t kItemResendMs = 3000;
-    constexpr float kItemSendMoveDistance = 16;
-    constexpr float kItemSendTurn = 0.1f;
-    constexpr uint32_t kMaxItemMovesPerSecond = 64;
+    constexpr float kItemSendMoveDistance = 4;
+    constexpr float kItemSendTurn = 0.05f;
+    constexpr uint32_t kMaxItemMovesPerSecond = 240;
     constexpr float kMaxItemMoveReach = 4096;
     constexpr size_t kMaxQueuedItemMoves = 128;
 
@@ -129,7 +129,9 @@ namespace coop
         uint32_t heardAt = 0;
         uint32_t stateTime = 0;
         bool dead = false, down = false, sitting = false;
+        bool knocked = false;
         uint16_t limbs = 0;
+        uint16_t exploded = 0;
         uint8_t pile = 0;
         float health = 0, maxHealth = 0;
         uint32_t idle = 0;
@@ -259,6 +261,9 @@ namespace coop
         HostBodies m_hostBodies;
         std::vector<uint32_t> m_sharedBoxes;
         FriendBodies m_friendBodies;
+        std::vector<uint32_t> m_grabsByOthers;
+        std::vector<net::NpcPose> m_npcPoses;
+        std::vector<net::NpcLimbs> m_limbReports;
         std::vector<net::ItemCount> m_refunds;
         std::vector<net::ItemState> m_myItems;
         std::map<uint32_t, net::ItemState> m_sentItems;
@@ -486,6 +491,12 @@ namespace coop
         {
             m_friendContainer.SettleWatched(hostRef, local);
         }
+        void SendItemGrab(uint32_t hostRef);
+        std::vector<uint32_t> TakeGrabsByOthers() { return std::move(m_grabsByOthers); }
+        void SendNpcPose(const net::NpcPose& pose, bool last);
+        void SendNpcLimbs(const net::NpcLimbs& l) const;
+        std::vector<net::NpcLimbs> TakeLimbReports() { return std::move(m_limbReports); }
+        std::vector<net::NpcPose> TakeNpcPoses() { return std::move(m_npcPoses); }
         std::vector<net::ItemCount> TakeItemRefunds() { return std::move(m_refunds); }
         void SetWorldItems(const std::vector<net::ItemState>& items);
         std::vector<ItemTakeFrom> TakeItemTakes() { return std::move(m_itemTakes); }
@@ -497,6 +508,8 @@ namespace coop
         std::vector<ItemMoveFrom> TakeItemMoves() { return std::move(m_itemMoves); }
         void RefundItems(uint8_t playerId, const net::ItemCount& refund);
         ItemActions LookAtItems(const std::vector<LocalItem>& local, bool sameArea, uint32_t myPlace = 0);
+        uint32_t ItemHostRef(uint32_t ourRef) const { return m_role == Role::Host ? ourRef : m_friendItems.HostRefOf(ourRef); }
+        uint32_t ItemOurRef(uint32_t hostRef) const { return m_role == Role::Host ? hostRef : m_friendItems.OurCopyOf(hostRef); }
         void ItemMade(uint32_t hostRef, uint32_t ourRef) { m_friendItems.Made(hostRef, ourRef); }
         uint32_t OurItemOf(uint32_t hostRef) const { return m_friendItems.OurRefOf(hostRef); }
         uint32_t HostItemOf(uint32_t ourRef) const { return m_friendItems.HostRefOf(ourRef); }

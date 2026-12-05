@@ -14,7 +14,7 @@
 
 namespace net
 {
-    constexpr uint32_t kProtocolVersion = 87;
+    constexpr uint32_t kProtocolVersion = 88;
     constexpr size_t kMaxNameLength = 32;
     constexpr size_t kMaxReasonLength = 200;
     constexpr size_t kMaxMessageSize = 64 * 1024;
@@ -101,6 +101,9 @@ namespace net
         Greet = 82,
         Ping = 83,
         SplitZones = 84,
+        ItemGrab = 103,
+        NpcPose = 104,
+        NpcLimbs = 105,
         MineChange = 63,
         ModsMatch = 48,
         NpcSpotAsk = 80,
@@ -269,6 +272,7 @@ namespace net
         uint32_t base = 0;
         uint32_t rolled = 0;
         uint16_t limbs = 0;
+        uint16_t exploded = 0;
         uint8_t pile = 0;
     };
     constexpr uint8_t kPileNone = 0, kPileGoo = 1, kPileAsh = 2, kPileAlien = 3, kPileLast = 3;
@@ -296,7 +300,8 @@ namespace net
     constexpr uint8_t kNpcDead = 0x80;
     constexpr uint8_t kNpcDown = 0x40;
     constexpr uint8_t kNpcSitting = 0x20;
-    constexpr uint8_t kKnownNpcFlags = kKnownPlayerStateFlags | kNpcDead | kNpcDown | kNpcSitting;
+    constexpr uint8_t kNpcKnocked = 0x10;
+    constexpr uint8_t kKnownNpcFlags = kKnownPlayerStateFlags | kNpcDead | kNpcDown | kNpcSitting | kNpcKnocked;
     struct NpcStates
     {
         uint32_t timeMs = 0;
@@ -483,6 +488,7 @@ namespace net
         uint8_t health = kNoCondition;
         uint8_t mods = 0;
         uint32_t space = 0;
+        float rx = 0, ry = 0, rz = 0;
     };
     Bytes Encode(const ItemStates& m);
     bool Decode(Reader& r, ItemStates& m);
@@ -970,6 +976,37 @@ namespace net
     bool Decode(Reader& r, ModFileAsk& m);
     Bytes Encode(const ModPiece& m);
     bool Decode(Reader& r, ModPiece& m);
+    struct ItemGrab
+    {
+        uint8_t player = 0;
+        uint32_t ref = 0;
+    };
+    Bytes Encode(const ItemGrab& m);
+    bool Decode(Reader& r, ItemGrab& m);
+    constexpr size_t kMaxPoseBones = 64;
+    struct NpcPose
+    {
+        uint32_t ref = 0;
+        uint32_t bonesHash = 0;
+        float x = 0, y = 0, z = 0;
+        float nodeX = 0, nodeY = 0, nodeZ = 0;
+        int16_t nodeQuat[4] = {0, 0, 0, 32767};
+        float rootX = 0, rootY = 0, rootZ = 0;
+        std::vector<uint32_t> names;
+        std::vector<int16_t> quats;
+        std::vector<int16_t> world;
+        static constexpr size_t kWorldPerBone = 7;
+        static constexpr float kWorldUnit = 16.0f;
+    };
+    Bytes Encode(const NpcPose& m);
+    bool Decode(Reader& r, NpcPose& m);
+    struct NpcLimbs
+    {
+        uint32_t ref = 0;
+        uint16_t limbs = 0, exploded = 0;
+    };
+    Bytes Encode(const NpcLimbs& m);
+    bool Decode(Reader& r, NpcLimbs& m);
     Bytes EncodeItemRefund(const ItemCount& m);
     bool DecodeItemRefund(Reader& r, ItemCount& m);
 }

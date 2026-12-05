@@ -9,6 +9,7 @@
 #include "coop/holds.h"
 #include "coop/shot_counter.h"
 #include "game/game.h"
+#include "game/body_sync.h"
 #include "game/puppet.h"
 
 #include <cstdint>
@@ -58,7 +59,7 @@ namespace game
             uint32_t nextGearCheck = 0;
             uint32_t dressings = 0;
         };
-        void UpdateCopies(const coop::Coop& coop, uint32_t now, const coop::Pose& myPose, const StandIns& standIns);
+        void UpdateCopies(coop::Coop& coop, uint32_t now, const coop::Pose& myPose, const StandIns& standIns);
         void HoldUnshared(coop::Coop& coop, uint32_t now, const coop::Pose& myPose, const StandIns& standIns);
         void AskWhereHeldAre(coop::Coop& coop, uint32_t now, const coop::Pose& myPose);
         std::map<uint32_t, uint32_t> m_spotAskedAt;
@@ -100,8 +101,7 @@ namespace game
             uint32_t nextGunCheck = 0;
             bool isGun = false;
             bool weaponWasOut = false;
-            uint16_t limbs = 0;
-            uint32_t nextLimbCheck = 0;
+            uint16_t limbs = 0, exploded = 0;
             uint32_t diedAt = 0;
             uint32_t nextLootAt = 0;
             uint8_t pile = 0;
@@ -139,6 +139,10 @@ namespace game
         std::map<uint32_t, SwitchedOff> m_switchedOff;
         std::map<uint32_t, uint32_t> m_localDeaths;
         std::set<uint32_t> m_piled;
+    public:
+        void UpdateBodies(coop::Coop& coop, const coop::Pose& me, uint32_t now) { m_bodies.Update(coop, *this, me, now); }
+    private:
+        BodySync m_bodies;
         uint32_t m_nextShare = 0;
         uint32_t m_nextStats = 0;
         uint32_t m_brought = 0;

@@ -665,6 +665,42 @@ namespace coop
             return;
         }
 
+        if (type == MsgType::NpcLimbs)
+        {
+            net::NpcLimbs l;
+            if (!player.joined || !Decode(r, l))
+                return;
+            if (m_limbReports.size() < 64)
+                m_limbReports.push_back(l);
+            return;
+        }
+
+        if (type == MsgType::NpcPose)
+        {
+            net::NpcPose p;
+            if (!player.joined || !Decode(r, p))
+                return;
+            auto same = std::find_if(m_npcPoses.begin(), m_npcPoses.end(), [&](const net::NpcPose& q) { return q.ref == p.ref; });
+            if (same != m_npcPoses.end())
+                *same = p;
+            else if (m_npcPoses.size() < 64)
+                m_npcPoses.push_back(p);
+            SendToJoined(Encode(p), false, peer);
+            return;
+        }
+
+        if (type == MsgType::ItemGrab)
+        {
+            net::ItemGrab g;
+            if (!player.joined || !Decode(r, g))
+                return;
+            g.player = player.id;
+            if (m_grabsByOthers.size() < 32)
+                m_grabsByOthers.push_back(g.ref);
+            SendToJoined(Encode(g), true, peer);
+            return;
+        }
+
         if (type == MsgType::PartyPerks)
         {
             net::PartyPerks m;
@@ -1420,6 +1456,24 @@ namespace coop
             net::PartyPerks m;
             if (Decode(r, m) && m.player != m_myId)
                 HeardPartyPerks(m.player, m.perks);
+        }
+        else if (type == MsgType::NpcPose)
+        {
+            net::NpcPose p;
+            if (Decode(r, p))
+            {
+                auto same = std::find_if(m_npcPoses.begin(), m_npcPoses.end(), [&](const net::NpcPose& q) { return q.ref == p.ref; });
+                if (same != m_npcPoses.end())
+                    *same = std::move(p);
+                else if (m_npcPoses.size() < 64)
+                    m_npcPoses.push_back(std::move(p));
+            }
+        }
+        else if (type == MsgType::ItemGrab)
+        {
+            net::ItemGrab g;
+            if (Decode(r, g) && g.player != m_myId && m_grabsByOthers.size() < 32)
+                m_grabsByOthers.push_back(g.ref);
         }
         else if (type == MsgType::PlayerModAnims)
         {
@@ -2852,8 +2906,10 @@ namespace coop
                 npc.stateTime = m.timeMs;
                 npc.dead = (n.flags & kNpcDead) != 0;
                 npc.limbs = n.limbs;
+                npc.exploded = n.exploded;
                 npc.pile = n.pile;
                 npc.down = (n.flags & kNpcDown) != 0;
+                npc.knocked = (n.flags & kNpcKnocked) != 0;
                 npc.sitting = (n.flags & kNpcSitting) != 0;
                 npc.health = n.health;
                 npc.maxHealth = n.maxHealth;
@@ -2968,6 +3024,35 @@ namespace coop
             view.sentSeen = view.seen;
             view.sentItems = items;
         }
+    }
+
+    void Coop::SendNpcPose(const net::NpcPose& pose, bool last)
+    {
+        if (!InGame())
+            return;
+        if (m_role == Role::Host)
+            SendToJoined(Encode(pose), last);
+        else
+            m_net->Send(1, Encode(pose), last);
+    }
+
+    void Coop::SendNpcLimbs(const net::NpcLimbs& l) const
+    {
+        if (!InGame())
+            return;
+        if (m_role == Role::Friend)
+            m_net->Send(1, Encode(l), true);
+    }
+
+    void Coop::SendItemGrab(uint32_t hostRef)
+    {
+        if (!InGame() || !hostRef)
+            return;
+        net::ItemGrab g{m_myId, hostRef};
+        if (m_role == Role::Host)
+            SendToJoined(Encode(g), true);
+        else
+            m_net->Send(1, Encode(g), true);
     }
 
     void Coop::ContainerChangeDone(uint8_t playerId, uint32_t ref, uint32_t seq, const ItemCount& refund)

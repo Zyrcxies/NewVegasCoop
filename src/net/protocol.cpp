@@ -412,6 +412,7 @@ namespace net
             if (n.flags & kNpcDead)
             {
                 w.U16(n.limbs);
+                w.U16(n.exploded);
                 w.U8(n.pile);
             }
         }
@@ -434,7 +435,7 @@ namespace net
                 !r.U32(n.weapon) || IsMadeWhilePlaying(n.weapon) || !r.U32(n.base) || IsMadeWhilePlaying(n.base) ||
                 (IsMadeWhilePlaying(n.ref) && n.base == 0) || !r.U32(n.rolled) || IsMadeWhilePlaying(n.rolled))
                 return false;
-            if ((n.flags & kNpcDead) && (!r.U16(n.limbs) || n.limbs >= 0x8000 || !r.U8(n.pile) || n.pile > kPileLast))
+            if ((n.flags & kNpcDead) && (!r.U16(n.limbs) || n.limbs >= 0x8000 || !r.U16(n.exploded) || !r.U8(n.pile) || n.pile > kPileLast))
                 return false;
             for (size_t j = 0; j < i; ++j)
                 if (m.npcs[j].ref == n.ref)
@@ -710,6 +711,114 @@ namespace net
         return r.AtEnd();
     }
 
+    Bytes Encode(const NpcLimbs& m)
+    {
+        Writer w(MsgType::NpcLimbs);
+        w.U32(m.ref);
+        w.U16(m.limbs);
+        w.U16(m.exploded);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, NpcLimbs& m)
+    {
+        return r.U32(m.ref) && r.U16(m.limbs) && r.U16(m.exploded) && m.ref != 0 && m.limbs < 0x8000 && r.AtEnd();
+    }
+
+    Bytes Encode(const NpcPose& m)
+    {
+        Writer w(MsgType::NpcPose);
+        w.U32(m.ref);
+        w.U32(m.bonesHash);
+        w.F32(m.x);
+        w.F32(m.y);
+        w.F32(m.z);
+        w.F32(m.nodeX);
+        w.F32(m.nodeY);
+        w.F32(m.nodeZ);
+        for (int16_t q : m.nodeQuat)
+            w.U16(static_cast<uint16_t>(q));
+        w.F32(m.rootX);
+        w.F32(m.rootY);
+        w.F32(m.rootZ);
+        size_t bones = std::min(m.quats.size() / 4, kMaxPoseBones);
+        w.U8(static_cast<uint8_t>(bones));
+        for (size_t i = 0; i < bones; ++i)
+            w.U32(i < m.names.size() ? m.names[i] : 0);
+        for (size_t i = 0; i < bones * 4; ++i)
+            w.U16(static_cast<uint16_t>(m.quats[i]));
+        bool world = m.world.size() == bones * NpcPose::kWorldPerBone;
+        w.U8(world ? 1 : 0);
+        if (world)
+            for (int16_t v : m.world)
+                w.U16(static_cast<uint16_t>(v));
+        return w.Take();
+    }
+
+    namespace
+    {
+        bool ReadQuat(Reader& r, int16_t (&q)[4])
+        {
+            for (int16_t& v : q)
+            {
+                uint16_t u = 0;
+                if (!r.U16(u))
+                    return false;
+                v = static_cast<int16_t>(u);
+            }
+            return true;
+        }
+    }
+
+    bool Decode(Reader& r, NpcPose& m)
+    {
+        uint8_t bones = 0;
+        if (!r.U32(m.ref) || !r.U32(m.bonesHash) || !r.F32(m.x) || !r.F32(m.y) || !r.F32(m.z) ||
+            !std::isfinite(m.x) || !std::isfinite(m.y) || !std::isfinite(m.z) || !r.F32(m.nodeX) || !r.F32(m.nodeY) ||
+            !r.F32(m.nodeZ) || !std::isfinite(m.nodeX) || !std::isfinite(m.nodeY) || !std::isfinite(m.nodeZ) ||
+            !ReadQuat(r, m.nodeQuat) || !r.F32(m.rootX) || !r.F32(m.rootY) || !r.F32(m.rootZ) ||
+            !std::isfinite(m.rootX) || !std::isfinite(m.rootY) || !std::isfinite(m.rootZ) || !r.U8(bones) ||
+            bones > kMaxPoseBones || m.ref == 0)
+            return false;
+        m.names.resize(bones);
+        for (uint32_t& n : m.names)
+            if (!r.U32(n))
+                return false;
+        m.quats.resize(static_cast<size_t>(bones) * 4);
+        for (int16_t& q : m.quats)
+        {
+            uint16_t v = 0;
+            if (!r.U16(v))
+                return false;
+            q = static_cast<int16_t>(v);
+        }
+        uint8_t world = 0;
+        if (!r.U8(world) || world > 1)
+            return false;
+        m.world.resize(world ? static_cast<size_t>(bones) * NpcPose::kWorldPerBone : 0);
+        for (int16_t& q : m.world)
+        {
+            uint16_t v = 0;
+            if (!r.U16(v))
+                return false;
+            q = static_cast<int16_t>(v);
+        }
+        return r.AtEnd();
+    }
+
+    Bytes Encode(const ItemGrab& m)
+    {
+        Writer w(MsgType::ItemGrab);
+        w.U8(m.player);
+        w.U32(m.ref);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, ItemGrab& m)
+    {
+        return r.U8(m.player) && r.U32(m.ref) && m.ref != 0 && r.AtEnd();
+    }
+
     Bytes EncodeItemRefund(const ItemCount& m)
     {
         Writer w(MsgType::ItemRefund);
@@ -866,13 +975,18 @@ namespace net
         w.F32(m.z);
         WriteCondition(w, m.health, m.mods);
         w.U32(m.space);
+        w.F32(m.rx);
+        w.F32(m.ry);
+        w.F32(m.rz);
         return w.Take();
     }
 
     bool Decode(Reader& r, ItemDrop& m)
     {
         return ReadStack(r, m.base, m.count) && r.F32(m.x) && r.F32(m.y) && r.F32(m.z) &&
-            ReadCondition(r, m.health, m.mods) && r.U32(m.space) && r.AtEnd();
+            ReadCondition(r, m.health, m.mods) && r.U32(m.space) && r.F32(m.rx) && r.F32(m.ry) && r.F32(m.rz) &&
+            std::fabs(m.rx) <= kMaxItemAngle && std::fabs(m.ry) <= kMaxItemAngle && std::fabs(m.rz) <= kMaxItemAngle &&
+            r.AtEnd();
     }
 
     Bytes Encode(const QuestStates& m)

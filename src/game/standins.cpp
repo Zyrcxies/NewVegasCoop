@@ -229,6 +229,7 @@ namespace game
         if (!coop::IsDue(now, e.retryAt))
             return false;
         e.ref = SpawnStandIn(remote.name.c_str(), looks);
+        SetPersistent(e.ref, true);
         if (!e.ref)
         {
             LOG_ERROR("Couldn't create a character for %s, retrying in %u s", remote.name.c_str(), kSpawnRetryMs / 1000);

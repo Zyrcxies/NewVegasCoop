@@ -31,6 +31,7 @@ namespace game
         uint32_t m_nextTravelLook = 0, m_travelJoins = 0;
         uint32_t m_nextLook = 0, m_nextReputationLook = 0, m_nextReputationResend = 0;
         std::map<uint32_t, std::pair<float, float>> m_sentReputations;
+        std::map<uint32_t, uint32_t> m_reputationAsked;   // our changes the host hasn't answered yet: until when
         uint32_t m_joins = 0;
         uint32_t m_quietUntil = 0;
         bool m_wasInGame = false;
