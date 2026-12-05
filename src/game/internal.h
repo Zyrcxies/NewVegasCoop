@@ -87,6 +87,7 @@ namespace game
     extern Script* g_noTalk;
     extern Script* g_fire;
     extern std::array<Script*, coop::kAttackVersions> g_attackAnim;
+    extern std::array<Script*, coop::kAttackVersions> g_attackAnimAimed;
     extern std::array<Script*, coop::kAttackVersions> g_throwAnim;
     extern std::array<Script*, coop::kAttackVersions> g_mineAnim;
     extern Script* g_placeAt;
@@ -195,6 +196,7 @@ namespace game
     extern Script* g_disableControl;
     extern Script* g_loadingScreen;
     extern Script* g_aiState;
+    extern Script* g_knockOver;
     extern Script* g_print;
     extern Script* g_openState;
     extern Script* g_setOpen;
@@ -252,6 +254,8 @@ namespace game
     extern Script* g_pcAddPackage;
     extern Script* g_pcRemovePackage;
     extern Script* g_teammates;
+    extern Script* g_setPersistent;
+    extern Script* g_reset3D;
     extern Script* g_isWaiting;
     extern Script* g_setWaiting;
     extern Script* g_followPackage;

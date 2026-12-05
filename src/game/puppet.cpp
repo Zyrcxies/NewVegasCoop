@@ -18,11 +18,13 @@ namespace game
     {
         constexpr uint32_t kWeaponCheckEveryMs = 250;
         constexpr uint32_t kDrawTakesMs = 800;
+        constexpr uint32_t kShotWaitMs = 3000;
+        constexpr uint32_t kWeaponRetriesBeforeBackoff = 3;
+        constexpr uint32_t kWeaponRetryBackoffMs = 5000;
         constexpr float kPutBackDistance = 200;
         constexpr float kTurnAtLeast = 0.01f;
         constexpr uint32_t kPutBackPauseMs = 300;
-        constexpr int kSpeedMultMin = 75, kSpeedMultMax = 135, kSpeedMultStep = 5;
-        constexpr float kSpeedPerSecondBehind = 200;
+        constexpr int kSpeedMultStep = 5;
         constexpr uint32_t kSpeedEveryMs = 150;
         constexpr float kPi = 3.14159265f;
         constexpr uint32_t kCopiedFlags = 0xFFBF;
@@ -61,6 +63,35 @@ namespace game
         coop::Pose at;
         if (!actor || !GetPose(actor, at))
             return;
+        auto finite = [](const coop::Pose& p) {
+            return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) && std::isfinite(p.heading);
+        };
+        if (!finite(want))
+        {
+            if (m_badWants++ < 5)
+                LOG_WARN("%s: skipped a target position with a broken value (%f %f %f)", m_who.c_str(), want.x, want.y,
+                    want.z);
+            return;
+        }
+        m_lastGood = want;
+        m_hasLastGood = true;
+        if (!finite(at))
+        {
+            ++m_badInARow;
+            if (m_badSelf++ < 5 || m_badSelf % 100 == 0)
+                LOG_WARN("%s: its own position had a broken value; put back at its player's (%.0f %.0f %.0f; %u times)",
+                    m_who.c_str(), m_lastGood.x, m_lastGood.y, m_lastGood.z, m_badSelf);
+            if (m_badInARow >= 10 && coop::IsDue(now, m_nextReset3D))
+            {
+                m_nextReset3D = now + 2000;
+                LOG_WARN("%s: its position broke %u frames in a row; its 3D and physics rebuilt", m_who.c_str(),
+                    m_badInARow);
+                Reset3D(actor);
+            }
+            Move(actor, m_lastGood);
+            return;
+        }
+        m_badInARow = 0;
 
         if (m_lastWantAt && now != m_lastWantAt)
         {
@@ -76,6 +107,12 @@ namespace game
         uint32_t theirs = (doing.moves & kCopiedFlags) | ((doing.flags & coop::Pose::kSneaking) ? coop::moves::kSneaking : 0);
         coop::Steer::Input in{at.x, at.y, want.x, want.y, m_wantVx, m_wantVy, want.heading, theirs};
         uint32_t flags = m_steer.Flags(in);
+        if (m_isPlayer && m_bodyFree && !m_steer.Moving())
+        {
+            flags &= ~(coop::moves::kTurnLeft | coop::moves::kTurnRight);
+            if (static_cast<int32_t>(m_bodyTurnUntil - now) > 0)
+                flags |= m_bodyTurnFlag;
+        }
         if (m_steer.Moving() != m_wasMoving || (m_steer.Moving() && m_steer.Running() != m_wasRunning))
             ++m_gaitChanges;
         m_wasMoving = m_steer.Moving();
@@ -90,14 +127,6 @@ namespace game
             base = base < 30 ? 30 : base > 300 ? 300 : base;
         }
         int mult = base;
-        if (m_steer.Moving() && speed > 30)
-        {
-            const coop::Pose& target = latest && latest->space == at.space ? *latest : want;
-            float along = ((target.x - at.x) * m_wantVx + (target.y - at.y) * m_wantVy) / speed;
-            int catchUp = 100 + static_cast<int>(along / speed * kSpeedPerSecondBehind);
-            catchUp = catchUp < kSpeedMultMin ? kSpeedMultMin : catchUp > kSpeedMultMax ? kSpeedMultMax : catchUp;
-            mult = base * catchUp / 100;
-        }
         if ((std::abs(mult - m_speedMult) >= kSpeedMultStep && now - m_speedSetAt >= kSpeedEveryMs) ||
             (mult == base && m_speedMult != base))
         {
@@ -153,20 +182,149 @@ namespace game
                 LOG_INFO("%s: couldn't jump (no physics controller)", m_who.c_str());
         }
         m_jumping = jumping;
-        UpdateWeaponOut(actor, (doing.flags & coop::Pose::kWeaponOut) != 0, now);
-        if (std::fabs(AngleDiff(at.heading, want.heading)) > kTurnAtLeast)
-            Turn(actor, want.heading);
+        UpdateWeaponOut(actor, (doing.flags & coop::Pose::kWeaponOut) != 0 && !(doing.flags & coop::Pose::kPipBoy), now);
+        UpdateAiming(actor, (doing.flags & coop::Pose::kAiming) != 0, now,
+            (doing.flags & coop::Pose::kSneaking) != 0);
+        {
+            constexpr uint8_t kBlockIdle = 0xAA, kAim = 0x11;
+            bool block = (doing.flags & coop::Pose::kBlocking) != 0 && (StanceFlags(actor) & coop::Pose::kWeaponOut);
+            bool swinging = static_cast<int32_t>(m_blockPausedUntil - now) > 0;
+            if (swinging)
+                block = false;
+            else if (block && !IsBlocking(actor))
+                SetBlocking(actor, true);
+            else if (!block && m_blockAsked)
+                SetBlocking(actor, false);
+            if (block && !PlaysGroup(actor, kBlockIdle) && coop::IsDue(now, m_nextBlock))
+            {
+                PlayLayerGroup(actor, kBlockIdle);
+                m_nextBlock = now + 250;
+            }
+            else if (!block && !swinging && m_blockAsked && PlaysGroup(actor, kBlockIdle))
+                PlayLayerGroup(actor, kAim);
+            if (block != m_blockAsked)
+                LOG_DEBUG("%s: %s", m_who.c_str(), block ? "blocks" : "stops blocking");
+            m_blockAsked = block;
+        }
+        {
+            constexpr uint32_t kPipboyExamine = 0x00022C11;
+            bool pip = (doing.flags & coop::Pose::kPipBoy) != 0;
+            bool playing = PlaysSequence(actor, "pipboy");
+            if (pip && !playing && !(StanceFlags(actor) & coop::Pose::kWeaponOut) &&
+                coop::IsDue(now, m_nextPipBoy))
+            {
+                if (m_pipBoy)
+                    LOG_DEBUG("%s: Pip-Boy look ended by itself after %u ms (open %u ms, %s): started again",
+                        m_who.c_str(), now - m_pipStartedAt, now - m_pipOpenedAt, m_pipFrozen ? "was held" : "wasn't held yet");
+                PlayIdle(actor, kPipboyExamine);
+                m_pipStartedAt = now;
+                m_pipFrozen = false;
+                m_nextPipBoy = now + 400;
+            }
+            else if (pip && playing && RaiseSequencePriority(actor, "pipboy", 60) > 0)
+            {
+                LOG_DEBUG("%s: Pip-Boy look restarted for its priority (open %u ms, %s)", m_who.c_str(),
+                    now - m_pipOpenedAt, m_pipFrozen ? "was held" : "wasn't held yet");
+                ResetAnimation(actor, 3);
+                m_nextPipBoy = now + 100;
+            }
+            else if (pip && playing && !m_pipFrozen && now - m_pipStartedAt >= g_pipFreezeMs)
+            {
+                m_pipFrozen = SetSequenceSpeed(actor, "pipboy", 0.0f);
+                m_pipElapsed = -1.0f;
+                if (m_pipFrozen)
+                    HoldSequenceElapsed(actor, "pipboy", m_pipElapsed);
+            }
+            else if (pip && playing && m_pipFrozen && m_pipElapsed >= 0)
+                HoldSequenceElapsed(actor, "pipboy", m_pipElapsed);
+            else if (!pip && playing && m_pipFrozen)
+            {
+                SetSequenceSpeed(actor, "pipboy", 1.0f);
+                m_pipFrozen = false;
+                m_pipElapsed = -1.0f;
+                m_nextPipBoy = now + 1500;
+            }
+            else if (!pip && playing && coop::IsDue(now, m_nextPipBoy))
+            {
+                ResetAnimation(actor, 3);
+                m_nextPipBoy = now + 400;
+            }
+            if (pip != m_pipBoy)
+                LOG_DEBUG("%s: %s", m_who.c_str(), pip ? "looks at the Pip-Boy" : "puts the Pip-Boy down");
+            if (pip && !m_pipBoy)
+                m_pipOpenedAt = now;
+            m_pipBoy = pip;
+        }
+        if (m_isPlayer)
+            StopOwnIdles(actor, now);
+        float face = want.heading;
+        if (m_isPlayer)
+        {
+            constexpr float kHeadLead = 0.87f;
+            bool free = g_headLook && !m_steer.Moving() &&
+                !(doing.flags & (coop::Pose::kWeaponOut | coop::Pose::kThirdPerson));
+            float dt = m_bodyAt ? (std::min)(0.1f, (now - m_bodyAt) / 1000.0f) : 0.0f;
+            m_bodyAt = now ? now : 1;
+            if (std::fabs(AngleDiff(want.heading, m_lookWas)) > 0.05f)
+            {
+                m_lookWas = want.heading;
+                m_lookMovedAt = now;
+            }
+            float before = m_body;
+            if (!m_bodySet || !free)
+            {
+                m_body = want.heading;
+                m_bodySet = true;
+            }
+            else
+            {
+                float d = AngleDiff(want.heading, m_body);
+                if (std::fabs(d) > kHeadLead)
+                    m_body += d - std::copysign(kHeadLead, d);
+                else if (now - m_lookMovedAt > 1500)
+                    m_body += d * (std::min)(1.0f, dt * 3.0f);
+                float turned = AngleDiff(m_body, before);
+                if (std::fabs(turned) > 0.002f)
+                {
+                    m_bodyTurnUntil = now + 250;
+                    m_bodyTurnFlag = turned > 0 ? coop::moves::kTurnRight : coop::moves::kTurnLeft;
+                }
+            }
+            m_bodyFree = free;
+            face = m_body;
+        }
+        if (std::fabs(AngleDiff(at.heading, face)) > kTurnAtLeast)
+            Turn(actor, face);
 
         float dx = at.x - want.x, dy = at.y - want.y;
         float error = std::sqrt(dx * dx + dy * dy);
         m_errorSum += error;
         m_errorMax = error > m_errorMax ? error : m_errorMax;
         ++m_frames;
-        if (error > kPutBackDistance && now - m_putBackAt >= kPutBackPauseMs)
+        uint8_t stance = 0;
+        int sitting = 0;
+        Stance(actor, stance, sitting);
+        bool own = LifeState(actor) != 0 || IsKnockedOut(actor) || sitting != 0;
+        if (!own)
+        if (!own)
         {
-            m_putBackAt = now;
-            Move(actor, want);
-            ++m_snaps;
+            if (error > kPutBackDistance * 3)
+            {
+                if (now - m_putBackAt >= kPutBackPauseMs)
+                {
+                    m_putBackAt = now;
+                    Move(actor, want);
+                    ++m_snaps;
+                }
+            }
+            else
+            {
+                float dz = want.z - at.z;
+                if (error > 0.5f || std::fabs(dz) > 2.0f)
+                {
+                    ++m_placed;
+                }
+            }
         }
         LogStats(now);
     }
@@ -200,8 +358,63 @@ namespace game
             LOG_DEBUG("%s now wears %zu items", m_who.c_str(), m_worn.size());
     }
 
+    void Puppet::UpdateAiming(TESObjectREFR* actor, bool want, uint32_t now, bool sneaking)
+    {
+        if (want && !(StanceFlags(actor) & coop::Pose::kWeaponOut))
+            want = false;
+        if (want)
+            m_aimOffSince = 0;
+        else if (m_aimAsked)
+        {
+            if (!m_aimOffSince)
+                m_aimOffSince = now ? now : 1;
+            if (now - m_aimOffSince < 200)
+                want = true;
+        }
+        if (want && m_aimAsked && sneaking != m_aimSneaking)
+            m_restartAimAt = now + m_restartDelay;
+        m_aimSneaking = sneaking;
+        if (m_restartAimAt && static_cast<int32_t>(now - m_restartAimAt) >= 0)
+        {
+            m_restartAimAt = 0;
+            if (want && IsAiming(actor))
+            {
+                SetAiming(actor, false);
+                SetAiming(actor, true);
+                LOG_DEBUG("%s: aimed again in the new stance after %s", m_who.c_str(), sneaking ? "crouching" : "standing up");
+            }
+        }
+        bool is = IsAiming(actor);
+        if (want == m_aimAsked && want == is && !coop::IsDue(now, m_nextAim))
+            return;
+        if (want != is)
+            SetAiming(actor, want);
+        if (want != m_aimAsked)
+            LOG_DEBUG("%s: %s", m_who.c_str(), want ? "aims down the sights" : "stops aiming");
+        m_aimAsked = want;
+        m_nextAim = now + 300;
+    }
+
     void Puppet::UpdateWeaponOut(TESObjectREFR* actor, bool want, uint32_t now)
     {
+        if (!want && static_cast<int32_t>(m_drawnForShotsUntil - now) > 0)
+            want = true;
+        if (m_pendingShots && !InLoadingScreen() && Is3DLoaded(actor) && (StanceFlags(actor) & coop::Pose::kWeaponOut))
+        {
+            DropBlockForAttack(actor);
+            PlayAttack(actor, m_worn, m_pendingShots);
+            ++m_shotsLate;
+            LOG_DEBUG("%s attacks (%u shots, held %u ms until its weapon was out)", m_who.c_str(), m_pendingShots,
+                now - m_pendingSince);
+            m_pendingShots = 0;
+        }
+        else if (m_pendingShots && now - m_pendingSince > kShotWaitMs)
+        {
+            ++m_shotsLost;
+            LOG_INFO("%s: %u shots not shown: its weapon still wasn't out after %u ms", m_who.c_str(),
+                m_pendingShots, now - m_pendingSince);
+            m_pendingShots = 0;
+        }
         if (want != m_weaponOut)
         {
             m_weaponOut = want;
@@ -227,7 +440,8 @@ namespace game
                 StopIdle(actor);
             SetAlert(actor, want);
             SetWeaponOut(actor, want);
-            m_nextWeaponCheck = now + kDrawTakesMs;
+            m_nextWeaponCheck = now + (m_weaponBackoff && m_weaponRetries >= kWeaponRetriesBeforeBackoff ?
+                kWeaponRetryBackoffMs : kDrawTakesMs);
         }
     }
 
@@ -235,6 +449,12 @@ namespace game
     {
         if (!actor)
             return;
+        if (InLoadingScreen() || !Is3DLoaded(actor))
+        {
+            LOG_DEBUG("%s: %u shots%s dropped: loading, or its 3D isn't there", m_who.c_str(), shots,
+                reload ? " and a reload" : "");
+            return;
+        }
         if (release)
         {
             ReleaseThrow(actor, m_worn);
@@ -243,17 +463,52 @@ namespace game
         }
         if (!(StanceFlags(actor) & coop::Pose::kWeaponOut))
         {
-            LOG_DEBUG("%s: didn't attack (%u shots%s): its weapon isn't out", m_who.c_str(), shots,
-                reload ? ", reload" : "");
+            uint32_t now = GetTickCount();
+            if (shots)
+            {
+                if (!m_pendingShots)
+                    m_pendingSince = now;
+                m_pendingShots = static_cast<uint8_t>((std::min)(255, m_pendingShots + shots));
+            }
+            m_drawnForShotsUntil = now + kShotWaitMs;
+            if (!m_weaponOut)
+            {
+                m_weaponOut = true;
+                if (InScriptAnimation(actor))
+                    StopIdle(actor);
+                SetAlert(actor, true);
+                SetWeaponOut(actor, true);
+            }
+            LOG_DEBUG("%s: %u shots%s before its weapon is out: drawing it, shots held", m_who.c_str(), shots,
+                reload ? " and a reload" : "");
             return;
         }
         if (shots)
         {
+            DropBlockForAttack(actor);
             PlayAttack(actor, m_worn, shots);
             LOG_DEBUG("%s attacks (%u shots)", m_who.c_str(), shots);
         }
         if (reload)
             LOG_DEBUG("%s reloads%s", m_who.c_str(), Reload(actor, 1) ? "" : " (couldn't: no gun, or another plugin replaced the game's reload)");
+    }
+
+    void Puppet::DropBlockForAttack(TESObjectREFR* actor)
+    {
+        m_blockPausedUntil = GetTickCount() + 700;
+        if (IsBlocking(actor))
+            SetBlocking(actor, false);
+    }
+    void Puppet::StopOwnIdles(TESObjectREFR* actor, uint32_t now)
+    {
+            return;
+        m_nextIdleCheck = now + 250;
+        if (PlaysSequence(actor, "idleanims") && !PlaysSequence(actor, "pipboy"))
+        {
+            if (m_idlesStopped++ < 5)
+                LOG_DEBUG("%s: stopped one of its own idle animations", m_who.c_str());
+            ResetAnimation(actor, 3);
+        }
     }
 
     void Puppet::LogStats(uint32_t now)
@@ -264,8 +519,8 @@ namespace game
         m_nextStats = now + m_statsEveryMs;
         if (first || m_frames == 0)
             return;
-        LOG_INFO("%s: off by %.0f on average (most %.0f) units; put back %u times; jumped %u times; legs took %u ms "
-            "on average (most %u) for %u changes", m_who.c_str(), m_errorSum / m_frames, m_errorMax, m_snaps, m_jumps,
+        LOG_INFO("%s: off by %.0f on average (most %.0f) units; put back %u times (placed %u frames); jumped %u times; legs took %u ms "
+            "on average (most %u) for %u changes", m_who.c_str(), m_errorSum / m_frames, m_errorMax, m_snaps, m_placed, m_jumps,
             m_lagCount ? m_lagSum / m_lagCount : 0, m_lagMax, m_lagCount);
         LOG_INFO("%s: %u ms behind their newest position on average (most %u) while moving; gait changed %u times; "
             "speed set %u times (now %d%%)", m_who.c_str(), m_behindCount ? m_behindSum / m_behindCount : 0, m_behindMax,
@@ -274,7 +529,7 @@ namespace game
             LOG_INFO("%s: its AI switched our legs off %u times, replaced our moves %u times, and the game didn't "
                 "use them %u times, in %u frames", m_who.c_str(), m_switchedOff, m_replaced, m_ignored, m_checked);
         m_errorSum = m_errorMax = 0;
-        m_frames = m_snaps = m_lagMax = m_lagCount = m_lagSum = m_jumps = 0;
+        m_frames = m_snaps = m_lagMax = m_lagCount = m_lagSum = m_jumps = m_placed = 0;
         m_checked = m_switchedOff = m_replaced = m_ignored = 0;
         m_behindSum = m_behindMax = m_behindCount = m_gaitChanges = m_speedChanges = 0;
     }

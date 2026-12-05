@@ -33,9 +33,28 @@ namespace game
     TESForm* LookupForm(uint32_t formId);
     TESObjectREFR* LookupRef(uint32_t refId);
     uint32_t RefId(const TESObjectREFR* ref);
+    void SetCulled(TESObjectREFR* ref, bool culled);
     bool GetPose(const TESObjectREFR* ref, coop::Pose& out);
 
     uint8_t StanceFlags(TESObjectREFR* ref);
+    bool IsAiming(TESObjectREFR* ref);
+    void SetAiming(TESObjectREFR* ref, bool aim);
+    void LetGoOfGrab();
+    int KnockedState(TESObjectREFR* ref);
+    void KnockOver(TESObjectREFR* ref);
+    void PlaceAt(TESObjectREFR* ref, float x, float y, float z);
+    bool IsBlocking(TESObjectREFR* ref);
+    void SetBlocking(TESObjectREFR* ref, bool block);
+    bool PlaysGroup(TESObjectREFR* ref, uint8_t group);
+    bool PipBoyOpen();
+    bool OnlyPauseMenuUp();
+    bool MenuOpen(uint32_t menu);
+    bool PlaysSequence(TESObjectREFR* ref, const char* part);
+    bool SetSequenceSpeed(TESObjectREFR* ref, const char* part, float speed);
+    bool HoldSequenceElapsed(TESObjectREFR* ref, const char* part, float& elapsed);
+    extern uint32_t g_pipFreezeMs;
+    int RaiseSequencePriority(TESObjectREFR* ref, const char* part, uint8_t priority);
+    int GroupByName(const char* name);
     void Stance(TESObjectREFR* ref, uint8_t& flags, int& sitting);
     std::vector<uint32_t> PlayerGear();
     std::vector<uint32_t> Gear(TESObjectREFR* ref, bool armourOnly);
@@ -53,6 +72,7 @@ namespace game
     std::vector<uint32_t> Followers();
     bool IsTeammate(TESObjectREFR* ref);
     std::vector<uint32_t> Teammates();
+    void SetPersistent(TESObjectREFR* ref, bool on);
     bool IsWaiting(TESObjectREFR* ref);
     void SetWaiting(TESObjectREFR* ref, bool waiting);
     TESForm* FollowPackage(TESObjectREFR* target);
@@ -76,8 +96,12 @@ namespace game
     std::vector<ObjectChange> TakeObjectChanges();
     bool IsDestroyed(const TESObjectREFR* ref);
     void SetDestroyedFlag(TESObjectREFR* ref, bool destroyed);
+    void ApplyPendingWeaponMods();
     bool PlayObjectGroup(TESObjectREFR* ref, uint16_t group, bool init);
+    bool PlayLayerGroup(TESObjectREFR* ref, uint16_t group);
     const char* PlayableGroupName(uint16_t group);
+    bool IsThirdPerson();
+    void SetFirstPerson(bool first);
     const void* Model(TESObjectREFR* ref);
     void DestructiblesNear(std::vector<TESObjectREFR*>& out, float range);
     float ObjectFullHealth(const TESObjectREFR* ref);
@@ -116,6 +140,11 @@ namespace game
     bool MoveIntoPlace(TESObjectREFR* ref, const coop::Pose& pose);
     void Turn(TESObjectREFR* ref, float heading);
     void SetPitch(TESObjectREFR* ref, float pitch);
+    void PuppetLook(TESObjectREFR* ref, float pitch, float heading, bool weaponOut);
+    void ForgetPuppetLooks();
+    extern bool g_headLook;
+    uint8_t CrippledLimbs(TESObjectREFR* ref);
+    void SetCrippledLimbs(TESObjectREFR* ref, uint8_t bits);
     void LogAimSlots(TESObjectREFR* ref);
     void SetWeaponOut(TESObjectREFR* ref, bool out);
     void SetDragging(bool on);
@@ -134,6 +163,8 @@ namespace game
     void ReplayingOthersLine(bool on);
     void RemoveAllItems(TESObjectREFR* ref);
     bool AddAndEquip(TESObjectREFR* ref, uint32_t formId, coop::GivenRounds* given = nullptr);
+    bool EquipOwnWeaponAfterCopy(TESObjectREFR* actor, uint32_t harmlessCopyId);
+    bool EquipWeaponOnBody(TESObjectREFR* body, uint32_t weapon);
     void RemoveItem(TESObjectREFR* ref, uint32_t formId);
     struct MyAttack
     {
@@ -210,6 +241,11 @@ namespace game
     void KillPlain(TESObjectREFR* ref);
     bool AiThreadsRunning();
     uint16_t LimbsGone(TESObjectREFR* ref);
+    bool CutLimb(TESObjectREFR* actor, int limb, bool explode = false);
+    bool CutRecently(const TESObjectREFR* actor, uint32_t ms);
+    uint16_t ExplodedLimbs(TESObjectREFR* ref);
+    uint16_t GoneLimbsMask(TESObjectREFR* ref);
+    const char* LimbNode(TESObjectREFR* actor, int limb);
     void SetMaxHealth(TESObjectREFR* ref, float health);
     std::vector<TESObjectREFR*> MapMarkers();
     bool CanTravelTo(const TESObjectREFR* marker);
@@ -224,6 +260,7 @@ namespace game
     void StopAnimFile(TESObjectREFR* actor, const std::string& path);
     bool IsPlayingAnimFile(TESObjectREFR* actor, const std::string& path, bool loop = true);
     void SetCollision(TESObjectREFR* actor, bool on);
+    bool SetPassThrough(TESObjectREFR* actor, bool through);
     void SetActorAlpha(TESObjectREFR* actor, float alpha);
     uint8_t PlayerDisabledControls();
     TESObjectREFR* SitInNearestChair(TESObjectREFR* actor);
@@ -310,6 +347,8 @@ namespace game
     void SetDetectionAnchors(const std::vector<uint32_t>& refs);
     std::string DetectionStats();
     std::string SightTest(uint32_t watcherId, uint32_t targetId);
+    bool InstallLoadFormGuard();
+    bool InstallPackageGuard();
     struct TalkLogLook
     {
         float scale = 1;
@@ -349,6 +388,8 @@ namespace game
     bool ReadMyLooks(net::PlayerLooks& out);
     bool ApplyLooks(TESObjectREFR* standIn, const net::PlayerLooks& looks, bool* headRemade = nullptr);
     bool RemakeFace(TESObjectREFR* standIn);
+    void HoldFaceRemakes(uint32_t until);
+    void SetFaceRemakes(bool on);
     const void* FaceNode(TESObjectREFR* standIn);
     void FaceToneFrame();
 
@@ -446,7 +487,9 @@ namespace game
     struct ReputationInfo { uint32_t form; std::string name; float fame, infamy; };
     std::vector<ReputationInfo> ReadReputations();
     void WriteReputation(uint32_t form, float fame, float infamy);
+    void ChangeReputation(uint32_t form, float fame, float infamy);
     void CloseMenu();
+    void Reset3D(TESObjectREFR* actor);
     TESObjectREFR* DialoguePartner();
     struct Spoken
     {

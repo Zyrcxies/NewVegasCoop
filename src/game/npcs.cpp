@@ -147,6 +147,7 @@ namespace game
                 continue;
             }
             bool dead = IsDead(actor), down = !dead && IsKnockedOut(actor);
+            m_bodies.Share(coop, actor, ref, at, myPose, now);
             Watched w;
             if (auto it = m_watched.find(ref); it != m_watched.end())
                 w = it->second;
@@ -159,6 +160,8 @@ namespace game
                     flags |= net::kNpcDown;
                 if (sitting)
                     flags |= net::kNpcSitting;
+                if (!down && KnockedState(actor) != 0)
+                    flags |= net::kNpcKnocked;
             }
             bool weaponOut = !dead && !down && (flags & coop::Pose::kWeaponOut);
             int shots = -1;
@@ -186,12 +189,14 @@ namespace game
             n.rolled = RolledAs(actor);
             if (dead)
             {
-                if (coop::IsDue(now, w.nextLimbCheck))
+                uint16_t gone = GoneLimbsMask(actor);
+                if (gone != w.limbs)
                 {
-                    w.limbs = LimbsGone(actor);
-                    w.nextLimbCheck = now + 1000;
+                    w.limbs = gone;
+                    w.exploded = ExplodedLimbs(actor) & gone;
                 }
                 n.limbs = w.limbs;
+                n.exploded = w.exploded;
                 if (!w.diedAt)
                     w.diedAt = now;
                 if (!w.pile && now - w.diedAt < 4000)
@@ -570,7 +575,7 @@ namespace game
         m_heldActors.clear();
     }
 
-    void Npcs::UpdateCopies(const coop::Coop& coop, uint32_t now, const coop::Pose& myPose, const StandIns& standIns)
+    void Npcs::UpdateCopies(coop::Coop& coop, uint32_t now, const coop::Pose& myPose, const StandIns& standIns)
     {
         const auto& shared = coop.Npcs();
         TakeBackWhenClosed();
@@ -752,6 +757,7 @@ namespace game
                 }
                 if (it != m_entries.end())
                     Release(ref);
+                m_bodies.MatchLimbs(coop, actor, ref, npc, now);
                 if (npc.pile && IsDead(actor) && !m_piled.count(ref))
                 {
                     MakePile(actor, npc.pile);
@@ -769,7 +775,8 @@ namespace game
                 auto due = m_nextRevive.find(ref);
                 if (due == m_nextRevive.end())
                     m_nextRevive[ref] = now + kReviveAfterMs;
-                else if (coop::IsDue(now, due->second) && !InventoryBusy(actor))
+                else if (coop::IsDue(now, due->second) && !InventoryBusy(actor) && m_made.count(ref) &&
+                    !CutRecently(actor, 3000))
                 {
                     LOG_INFO("NPCs: %s (%08X) is dead here but alive on the host (health %.0f / %.0f there); bringing "
                         "it back", Name(actor), ref, npc.health, npc.maxHealth);
@@ -1189,6 +1196,7 @@ namespace game
         for (auto it = m_piled.begin(); it != m_piled.end();)
             it = net::IsMadeWhilePlaying(*it) ? m_piled.erase(it) : std::next(it);
         m_watched.clear();
+        m_bodies.Forget();
     }
 
     void Npcs::LogStats(uint32_t now, size_t shared)

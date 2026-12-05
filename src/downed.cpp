@@ -205,13 +205,23 @@
         g_downed = down;
         g_downedAt = g_nextBleedNotice = now;
         game::SetPlayerControls(!down);
+        static bool s_wasFirstPerson = false;
         if (down)
         {
             g_chatHistory.Add("* You are down");
+            game::SetAiming(game::Player(), false);
+            game::SetWeaponOut(game::Player(), false);
+            s_wasFirstPerson = !game::IsThirdPerson();
+            if (s_wasFirstPerson)
+                game::SetFirstPerson(false);
             game::PlayAnimFile(game::Player(), kDownedAnim);
         }
         else
+        {
             game::StopAnimFile(game::Player(), kDownedAnim);
+            if (s_wasFirstPerson)
+                game::SetFirstPerson(true);
+        }
         LOG_INFO("%s", down ? "We're down" : "We're back up");
     }
 
@@ -340,8 +350,15 @@
                 if (std::fabs(them.z - me.z) > 60)
                     to.z = them.z;
                 float dx = to.x - me.x, dy = to.y - me.y;
-                if (dx * dx + dy * dy > 1 && dx * dx + dy * dy < kDragFollowMax * kDragFollowMax)
-                    game::Move(player, to);
+                float gap = std::sqrt(dx * dx + dy * dy);
+                if (gap > 1 && gap < kDragFollowMax)
+                {
+                    float k = gap > 150 ? 1.0f : 0.35f;
+                    game::PlaceAt(player, me.x + dx * k, me.y + dy * k, to.z != me.z ? me.z + (to.z - me.z) * k : me.z);
+                    float turn = std::remainder(to.heading - me.heading, 6.2831853f);
+                    if (std::fabs(turn) > 0.05f)
+                        game::Turn(player, me.heading + turn * 0.2f);
+                }
             }
         }
         if (g_downed)

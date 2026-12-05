@@ -51,6 +51,12 @@ namespace game
         std::string who = m_coop->NameOf(use.player);
         TESObjectREFR* ref = Ours(use.ref) ? LookupRef(use.ref) : nullptr;
         bool ok = UsedLikeActivator(ref);
+        if (ok && ref->baseForm->typeID == kFormType_TESObjectACTI &&
+            *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(ref->baseForm) + 0x80))
+        {
+            LOG_DEBUG("Activations: %s drank from %08X (a water source): theirs alone, not replayed", who.c_str(), use.ref);
+            return;
+        }
         if (ok && host)
         {
             coop::Pose them, it;

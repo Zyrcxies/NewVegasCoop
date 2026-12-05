@@ -2,6 +2,7 @@
 
 #include "game/game.h"
 #include "game/far_interior.h"
+#include "game/ragdoll.h"
 #include "game/internal.h"
 #include "game/level_up.h"
 #include "game/perk_menu.h"
@@ -71,6 +72,14 @@ namespace game
         return ref ? ref->refID : 0;
     }
 
+    void SetCulled(TESObjectREFR* ref, bool culled)
+    {
+        NiNode* node = ref ? ref->GetNiNode() : nullptr;
+        if (!node)
+            return;
+        auto& flags = *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(node) + 0x30);
+        flags = culled ? (flags | 1u) : (flags & ~1u);
+    }
     bool GetPose(const TESObjectREFR* ref, coop::Pose& out)
     {
         if (!ref || !ref->parentCell)
@@ -94,6 +103,34 @@ namespace game
                 return 0;
             return static_cast<int>(result.GetNumber());
         }
+    }
+
+    // aiming down the sights. Decomp: Actor_GetIronSights 0x008BBC10 (thiscall, bool) and
+    // Actor::SetAimingWeapon 0x008BB650 (thiscall: aim, bypass the "already so" check, keep if the weapon can't)
+    bool IsAiming(TESObjectREFR* ref)
+    {
+        if (!IsActor(ref))
+            return false;
+        return reinterpret_cast<bool(__thiscall*)(TESObjectREFR*)>(0x008BBC10)(ref);
+    }
+
+    void SetAiming(TESObjectREFR* ref, bool aim)
+    {
+        if (!IsActor(ref))
+            return;
+        reinterpret_cast<void(__thiscall*)(TESObjectREFR*, bool, bool, bool)>(0x008BB650)(ref, aim, false, false);
+    }
+
+    // blocking. Decomp: Actor_SetBlock 0x00894CC0 (thiscall, bool) sets the byte at actor + 0xF0
+    bool IsBlocking(TESObjectREFR* ref)
+    {
+        return IsActor(ref) && *(reinterpret_cast<const uint8_t*>(ref) + 0xF0) != 0;
+    }
+
+    void SetBlocking(TESObjectREFR* ref, bool block)
+    {
+        if (IsActor(ref))
+            reinterpret_cast<bool(__thiscall*)(TESObjectREFR*, bool)>(0x00894CC0)(ref, block);
     }
 
     uint8_t StanceFlags(TESObjectREFR* ref)
@@ -224,6 +261,8 @@ namespace game
             s.m_dataLen = s.m_bufLen = static_cast<UInt16>(len);
         }
 
+    bool g_noRotateFlag = true;
+
     TESObjectREFR* SpawnStandIn(const char* name, const net::PlayerLooks* looks)
     {
         TESForm* original = LookupForm(ids::kStandInBase);
@@ -237,6 +276,8 @@ namespace game
             return nullptr;
         auto* base = static_cast<TESActorBase*>(copy);
         SetName(base->fullName.name, name);
+        if (g_noRotateFlag)
+            base->baseData.flags |= 0x40000000;   // "no rotate to head track" (TESActorBaseData_IsNoRotateToHeadTrack)
         base->container.formCountList.m_listHead.data = nullptr;
         base->container.formCountList.m_listHead.next = nullptr;
         if (g_noTalk)
@@ -263,8 +304,19 @@ namespace game
         MoveOnto(ref, Player());
     }
 
+    namespace
+    {
+        std::mutex g_movedMx;
+        std::map<uint32_t, uint32_t> g_movedAt;
+    }
+
     void MoveOnto(TESObjectREFR* ref, TESObjectREFR* to)
     {
+        if (ref)
+        {
+            std::lock_guard<std::mutex> lock(g_movedMx);
+            g_movedAt[RefId(ref)] = GetTickCount();
+        }
         if (g_compiled && ref && to)
             g_scripts->CallFunctionAlt(g_bringToPlayer, ref, 1, to);
     }
@@ -290,6 +342,18 @@ namespace game
         g_scripts->CallFunctionAlt(g_travel, ref, 5, place, FloatArg(pose.x), FloatArg(pose.y), FloatArg(pose.z),
             FloatArg(pose.heading * kRadToDeg));
         return true;
+    }
+
+    // set a ref's position directly (no script): what the console's SetPos does. Decomp:
+    // TESObjectREFR::SetLocationOnReference 0x00575830 (thiscall, const NiPoint3&) and Script_SetPosBase 0x005C0740
+    // (cdecl ref, axis, value: re-reads the position, moves the character controller and the 3D, resets its physics)
+    void PlaceAt(TESObjectREFR* ref, float x, float y, float z)
+    {
+        if (!ref || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+            return;
+        float p[3] = {x, y, z};
+        reinterpret_cast<void(__thiscall*)(TESObjectREFR*, const float*)>(0x00575830)(ref, p);
+        reinterpret_cast<void(__cdecl*)(TESObjectREFR*, char, float)>(0x005C0740)(ref, 'Z', z);
     }
 
     bool TravelTo(const coop::Pose& pose)
@@ -345,9 +409,358 @@ namespace game
         if (!anim)
             return;
         void** playing = reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(anim) + kAnimSequences);
-        if (playing[4] && playing[5] && playing[6])
-            for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < 3; ++i)
+            if (playing[4 + i])
                 slots[i] = playing[4 + i];
+    }
+
+    std::map<uint32_t, uint32_t> g_lookFirstSeen, g_lookNextFix;
+    std::map<uint32_t, bool> g_headLookOn;
+    struct HeadPoint { float p[3]; uint32_t at; };
+    std::mutex g_headMx;
+    std::map<const void*, HeadPoint> g_headPoints;
+
+    namespace
+    {
+        std::map<uint32_t, uint32_t> g_ownGroups;
+    }
+
+    void ForgetPuppetLooks()
+    {
+        g_lookFirstSeen.clear();
+        g_lookNextFix.clear();
+        g_headLookOn.clear();
+        g_ownGroups.clear();
+        std::lock_guard<std::mutex> lock(g_headMx);
+        g_headPoints.clear();
+    }
+
+    namespace
+    {
+        bool Writable(const void* p, size_t size)
+        {
+            if (!p || reinterpret_cast<uintptr_t>(p) < 0x10000)
+                return false;
+            MEMORY_BASIC_INFORMATION m;
+            if (!VirtualQuery(p, &m, sizeof(m)) || m.State != MEM_COMMIT ||
+                !(m.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) || (m.Protect & PAGE_GUARD))
+                return false;
+            auto end = reinterpret_cast<uintptr_t>(m.BaseAddress) + m.RegionSize;
+            return reinterpret_cast<uintptr_t>(p) + size <= end;
+        }
+
+        bool SequenceArraysOk(uint8_t* seq, uint32_t& n, uint8_t*& items, uint8_t*& tags)
+        {
+            if (!Writable(seq, 0x30))
+                return false;
+            n = *reinterpret_cast<uint32_t*>(seq + 0x0C);
+            items = *reinterpret_cast<uint8_t**>(seq + 0x14);
+            tags = *reinterpret_cast<uint8_t**>(seq + 0x18);
+            return n > 0 && n <= 512 && Writable(items, n * 0x10) && Writable(tags, n * 0x14);
+        }
+
+        // the crouched aim up/down sequences give the pelvis priority 25 and the level aim 26: raise each bone to the
+        // level aim's (NiControllerSequence: interp items +0x14, 0x10 each, priority +0x0D; ID tags +0x18, 0x14 each, name first)
+        bool MatchAimPriorities(uint8_t* base, uint8_t* tilt)
+        {
+            if (!base || !tilt)
+                return false;
+            uint32_t checkB = 0, checkT = 0;
+            uint8_t *ib = nullptr, *tb = nullptr, *it = nullptr, *tt0 = nullptr;
+            if (!SequenceArraysOk(base, checkB, ib, tb) || !SequenceArraysOk(tilt, checkT, it, tt0))
+                return false;
+            uint32_t nb = *reinterpret_cast<uint32_t*>(base + 0x0C), nt = *reinterpret_cast<uint32_t*>(tilt + 0x0C);
+            uint8_t* bi = *reinterpret_cast<uint8_t**>(base + 0x14);
+            uint8_t* ti = *reinterpret_cast<uint8_t**>(tilt + 0x14);
+            uint8_t* bt = *reinterpret_cast<uint8_t**>(base + 0x18);
+            uint8_t* tt = *reinterpret_cast<uint8_t**>(tilt + 0x18);
+            if (!bi || !ti || !bt || !tt || nb > 512 || nt > 512)
+                return false;
+            bool changed = false;
+            for (uint32_t i = 0; i < nt; ++i)
+            {
+                const char* bone = *reinterpret_cast<const char* const*>(tt + i * 0x14);
+                if (!bone)
+                    continue;
+                for (uint32_t k = 0; k < nb; ++k)
+                    if (*reinterpret_cast<const char* const*>(bt + k * 0x14) == bone)
+                    {
+                        uint8_t want = bi[k * 0x10 + 0x0D];
+                        if (ti[i * 0x10 + 0x0D] < want)
+                        {
+                            ti[i * 0x10 + 0x0D] = want;
+                            changed = true;
+                        }
+                        break;
+                    }
+            }
+            return changed;
+        }
+    }
+
+    bool g_headLook = true;
+
+    namespace
+    {
+        uintptr_t g_lookAtOrig = 0, g_easeOutOrig[4] = {}, g_lookOffOrig[2] = {}, g_adjustOrig = 0;
+        // DoLookAtIK 0x00C7AA60 calls AdjustCurrentTarget (0x00C78160) here: it parks the target beside the head when
+        // easing out (+0xB2) or when it thinks the target is behind the character (+0x1A4)
+        constexpr uintptr_t kAdjustCall = 0x00C7AA8A;
+        std::atomic<uint32_t> g_adjustEaseOut{0}, g_adjustBehind{0}, g_adjustCalls{0}, g_adjustDriven{0}, g_adjustPulled{0};
+        // Actor_UpdateRagdollAnimState switches the look IK off here for some weapons
+        constexpr uintptr_t kLookOffCalls[2] = {0x008BD521, 0x008A3AA6};
+        constexpr uintptr_t kLookAtCall = 0x008A3AD1;
+        // the look IK's ease-outs: three in HandleHeadTracking 0x8A3100, one in Actor_UpdateRagdollAnimState (0x8BD483)
+        constexpr uintptr_t kEaseOutCalls[4] = {0x008A31AF, 0x008A3A93, 0x008A3B25, 0x008BD483};
+
+        bool OurHeadPoint(const void* ctrl, float* out)
+        {
+            std::lock_guard<std::mutex> lock(g_headMx);
+            auto it = g_headPoints.find(ctrl);
+            if (it == g_headPoints.end() || GetTickCount() - it->second.at > 1000)
+                return false;
+            if (out)
+                std::memcpy(out, it->second.p, sizeof it->second.p);
+            return true;
+        }
+
+        void __fastcall LookAtHook(void* ctrl, void*, const float* point, bool activate)
+        {
+            float ours[3];
+            const float* use = OurHeadPoint(ctrl, ours) ? ours : point;
+            reinterpret_cast<void(__thiscall*)(void*, const float*, bool)>(g_lookAtOrig)(ctrl, use, activate);
+        }
+
+        template <int I>
+        void __fastcall EaseOutHook(void* ctrl, void*, bool easeOut)
+        {
+            if (easeOut && OurHeadPoint(ctrl, nullptr))
+                easeOut = false;
+            reinterpret_cast<void(__thiscall*)(void*, bool)>(g_easeOutOrig[I])(ctrl, easeOut);
+        }
+
+        // MiddleHighProcess_LoadDynamicIdle (0x921120): an actor's own idle pick
+        constexpr uintptr_t kLoadIdleSlots[2] = {0x01087D3C, 0x01089524};
+        uintptr_t g_loadIdleOrig[2] = {};
+        std::atomic<uint32_t> g_idlesRefused{0};
+
+        template <int I>
+        bool __fastcall LoadIdleHook(void* process, void*, TESObjectREFR* actor)
+        {
+            if (actor && IsStandIn(actor))
+            {
+                ++g_idlesRefused;
+                return false;
+            }
+            return reinterpret_cast<bool(__thiscall*)(void*, TESObjectREFR*)>(g_loadIdleOrig[I])(process, actor);
+        }
+
+        // HighProcess::StartIdleAnimation (0x8DAB40, slot 0x010878A8): with no idle given the game picks one
+        constexpr uintptr_t kStartIdleSlot = 0x010878A8;
+        uintptr_t g_startIdleOrig = 0;
+
+        bool __fastcall StartIdleHook(void* process, void*, TESObjectREFR* actor, void* idle, int playType, int start,
+            int force, int check)
+        {
+            if (!idle && actor && IsStandIn(actor))
+            {
+                ++g_idlesRefused;
+                return false;
+            }
+            return reinterpret_cast<bool(__thiscall*)(void*, TESObjectREFR*, void*, int, int, int, int)>(g_startIdleOrig)(
+                process, actor, idle, playType, start, force, check);
+        }
+
+        bool PatchSlot(uintptr_t slot, const void* to, uintptr_t& was, uintptr_t expect = 0x00921120)
+        {
+            auto* p = reinterpret_cast<uintptr_t*>(slot);
+            if (*p != expect)
+                return false;
+            DWORD old;
+            if (!VirtualProtect(p, 4, PAGE_READWRITE, &old))
+                return false;
+            was = *p;
+            *p = reinterpret_cast<uintptr_t>(to);
+            VirtualProtect(p, 4, old, &old);
+            return true;
+        }
+
+        void __fastcall AdjustHook(void* ctrl, void*)
+        {
+            float ours[3];
+            uint8_t* c = static_cast<uint8_t*>(ctrl);
+            bool driven = OurHeadPoint(ctrl, ours);
+            ++g_adjustCalls;
+            if (driven)
+                ++g_adjustDriven;
+            if (driven && c[0xB2])
+            {
+                c[0xB2] = 0;
+                ++g_adjustEaseOut;
+            }
+            reinterpret_cast<void(__thiscall*)(void*)>(g_adjustOrig)(ctrl);
+            if (driven)
+            {
+                // its last step pulls the target toward the head bone (0x00C785F3): put ours back
+                float* t = reinterpret_cast<float*>(c + 0xD0);
+                float want[3] = {ours[0] / 7.0f, ours[1] / 7.0f, ours[2] / 7.0f};
+                if (c[0x1A4])
+                    ++g_adjustBehind;
+                else if (std::fabs(t[0] - want[0]) + std::fabs(t[1] - want[1]) + std::fabs(t[2] - want[2]) > 1.0f)
+                    ++g_adjustPulled;
+                c[0x1A4] = 0;
+                t[0] = want[0];
+                t[1] = want[1];
+                t[2] = want[2];
+                t[3] = 0.0f;
+            }
+        }
+
+        template <int I>
+        void __fastcall LookOffHook(void* ctrl, void*, int enabled)
+        {
+            if (!(enabled & 0xFF) && OurHeadPoint(ctrl, nullptr))
+                return;
+            reinterpret_cast<void(__thiscall*)(void*, int)>(g_lookOffOrig[I])(ctrl, enabled);
+        }
+
+        bool HookHeadTracking()
+        {
+            static int s_state = 0;
+            if (s_state)
+                return s_state > 0;
+            s_state = -1;
+            for (uintptr_t site : kEaseOutCalls)
+                if (*reinterpret_cast<const uint8_t*>(site) != 0xE8)
+                {
+                    LOG_WARN("Head look: %08X isn't a call (another plugin?); stand-ins' heads stay as the game has them",
+                        static_cast<unsigned>(site));
+                    return false;
+                }
+            if (*reinterpret_cast<const uint8_t*>(kLookAtCall) != 0xE8 || *reinterpret_cast<const uint8_t*>(kLookOffCalls[0]) != 0xE8 ||
+                *reinterpret_cast<const uint8_t*>(kLookOffCalls[1]) != 0xE8 || *reinterpret_cast<const uint8_t*>(kAdjustCall) != 0xE8)
+            {
+                LOG_WARN("Head look: %08X isn't a call; stand-ins' heads stay as the game has them",
+                    static_cast<unsigned>(kLookAtCall));
+                return false;
+            }
+            g_lookAtOrig = HookCall(kLookAtCall, reinterpret_cast<const void*>(&LookAtHook));
+            g_easeOutOrig[0] = HookCall(kEaseOutCalls[0], reinterpret_cast<const void*>(&EaseOutHook<0>));
+            g_easeOutOrig[1] = HookCall(kEaseOutCalls[1], reinterpret_cast<const void*>(&EaseOutHook<1>));
+            g_easeOutOrig[2] = HookCall(kEaseOutCalls[2], reinterpret_cast<const void*>(&EaseOutHook<2>));
+            g_easeOutOrig[3] = HookCall(kEaseOutCalls[3], reinterpret_cast<const void*>(&EaseOutHook<3>));
+            g_lookOffOrig[0] = HookCall(kLookOffCalls[0], reinterpret_cast<const void*>(&LookOffHook<0>));
+            g_lookOffOrig[1] = HookCall(kLookOffCalls[1], reinterpret_cast<const void*>(&LookOffHook<1>));
+            g_adjustOrig = HookCall(kAdjustCall, reinterpret_cast<const void*>(&AdjustHook));
+            bool idles = PatchSlot(kLoadIdleSlots[0], reinterpret_cast<const void*>(&LoadIdleHook<0>), g_loadIdleOrig[0]);
+            idles = PatchSlot(kLoadIdleSlots[1], reinterpret_cast<const void*>(&LoadIdleHook<1>), g_loadIdleOrig[1]) && idles;
+            idles = PatchSlot(kStartIdleSlot, reinterpret_cast<const void*>(&StartIdleHook), g_startIdleOrig, 0x008DAB40) && idles;
+            LOG_INFO("Idles: other players' characters %s", idles ? "pick no idles of their own" :
+                "may still pick idles (the process tables aren't as expected)");
+            s_state = 1;
+            LOG_INFO("Head look: hooked the game's head tracking (stand-ins look where their players look)");
+            return true;
+        }
+    }
+
+    void HeadLookAt(TESObjectREFR* ref, float pitch, float heading, bool on)
+    {
+        uint8_t* ctrl = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(ref) + 0xAC);   // Actor::m_pRagdollController
+        if (!ctrl || !Writable(ctrl, 0x100))
+            return;
+        bool& was = g_headLookOn[ref->refID];
+        if (!on || !HookHeadTracking())
+        {
+            if (was)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(g_headMx);
+                    g_headPoints.erase(ctrl);
+                }
+                reinterpret_cast<void(__thiscall*)(void*, int)>(0x00C75580)(ctrl, 0);
+                ctrl[0xB1] = 0;
+            }
+            was = false;
+            return;
+        }
+        float head[3];
+        if (!BoneWorldPos(ref, "Bip01 Head", head))
+            return;
+        constexpr float kAhead = 1000.0f;
+        float c = std::cos(pitch);
+        float point[3] = {head[0] + kAhead * c * std::sin(heading), head[1] + kAhead * c * std::cos(heading),
+            head[2] - kAhead * std::sin(pitch)};
+        if (float elbow[3], hand[3]; PlaysSequence(ref, "pipboy") && BoneWorldPos(ref, "Bip01 L Forearm", elbow) &&
+            BoneWorldPos(ref, "Bip01 L Hand", hand))
+        {
+            float d[3];
+            for (int i = 0; i < 3; ++i)
+                d[i] = elbow[i] + (hand[i] - elbow[i]) * 0.75f - head[i];
+            float reach = kAhead / (std::max)(1.0f, std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]));
+            for (int i = 0; i < 3; ++i)
+                point[i] = head[i] + d[i] * reach;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_headMx);
+            HeadPoint& hp = g_headPoints[ctrl];
+            std::memcpy(hp.p, point, sizeof point);
+            hp.at = GetTickCount();
+        }
+        ctrl[0xB1] = 1;
+        reinterpret_cast<void(__thiscall*)(void*, const float*, bool)>(0x008A3B70)(ctrl, point, true);
+        was = true;
+    }
+
+    void PuppetLook(TESObjectREFR* ref, float pitch, float heading, bool weaponOut)
+    {
+        if (!IsActor(ref) || !std::isfinite(pitch) || !std::isfinite(heading))
+            return;
+        {
+            auto& s_firstSeen = g_lookFirstSeen;
+            uint32_t t = GetTickCount();
+            auto [it, fresh] = s_firstSeen.emplace(ref->refID, t);
+            if (fresh || t - it->second < 3000 || !ref->GetNiNode())
+                return;
+        }
+        // no head-track marker (HighProcess +0x3F8)
+        AnimData* anim = ref->GetAnimData();
+        if (!anim)
+            return;
+        uint8_t* a = reinterpret_cast<uint8_t*>(anim);
+        auto& s_nextFix = g_lookNextFix;
+        uint32_t now = GetTickCount();
+        uint32_t& next = s_nextFix[ref->refID];
+        if (static_cast<int32_t>(now - next) >= 0)
+        {
+            next = now + 1000;
+            uint8_t* manager = *reinterpret_cast<uint8_t**>(a + process::kAnimController);
+            auto* const* sequences = manager ? *reinterpret_cast<uint8_t* const* const*>(manager + process::kControllerSequences) : nullptr;
+            uint16_t count = manager ? *reinterpret_cast<const uint16_t*>(manager + process::kControllerSequenceSlots) : 0;
+            std::map<std::string, uint8_t*> byName;
+            for (uint16_t i = 0; sequences && i < count && i < 1024; ++i)
+                if (uint8_t* s = sequences[i])
+                {
+                    std::string nm = SequenceName(s);
+                    for (char& c : nm)
+                        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    byName[nm] = s;
+                }
+            int fixed = 0;
+            for (const auto& [nm, s] : byName)
+                for (const char* suffix : {"up.kf", "down.kf"})
+                {
+                    size_t n = std::strlen(suffix);
+                    if (nm.size() > n && nm.compare(nm.size() - n, n, suffix) == 0 && nm.find("aim") != std::string::npos)
+                    {
+                        auto base = byName.find(nm.substr(0, nm.size() - n) + ".kf");
+                        if (base != byName.end() && MatchAimPriorities(base->second, s))
+                            ++fixed;
+                    }
+                }
+            if (fixed)
+                LOG_DEBUG("%08X: %d aim up/down animations given their level aim's priorities", ref->refID, fixed);
+        }
+        HeadLookAt(ref, pitch, heading, g_headLook && !IsDead(ref) && KnockedState(ref) == 0);
     }
 
     void LogAimSlots(TESObjectREFR* ref)
@@ -368,6 +781,193 @@ namespace game
             "%04X (weapon layers); weapon %s", SequenceName(slots[0]), SequenceName(slots[1]), SequenceName(slots[2]),
             SequenceName(playing[4]), SequenceName(playing[5]), SequenceName(playing[6]), ref->rotX, group(0), group(4),
             group(5), group(6), (StanceFlags(ref) & coop::Pose::kWeaponOut) ? "out" : "away");
+    }
+
+    bool PlaysGroup(TESObjectREFR* ref, uint8_t group)
+    {
+        AnimData* anim = IsActor(ref) ? ref->GetAnimData() : nullptr;
+        if (!anim)
+            return false;
+        const uint8_t* a = reinterpret_cast<const uint8_t*>(anim);
+        for (int i = 0; i < process::kAnimLayers; ++i)
+        {
+            uint16_t g = *reinterpret_cast<const uint16_t*>(a + process::kAnimGroupIds + 2 * i);
+            if (g != 0xFFFF && (g & 0xFF) == group && *reinterpret_cast<void* const*>(a + kAnimSequences + 4 * i))
+                return true;
+        }
+        return false;
+    }
+
+    // set the playback speed (NiControllerSequence frequency, +0x28) of the layers playing a file with
+    // this in its name; true if any
+    bool SetSequenceSpeed(TESObjectREFR* ref, const char* part, float speed)
+    {
+        AnimData* anim = IsActor(ref) ? ref->GetAnimData() : nullptr;
+        if (!anim || !part)
+            return false;
+        uint8_t* a = reinterpret_cast<uint8_t*>(anim);
+        bool any = false;
+        for (int i = 0; i < process::kAnimLayers; ++i)
+        {
+            uint8_t* seq = *reinterpret_cast<uint8_t**>(a + kAnimSequences + 4 * i);
+            if (!seq)
+                continue;
+            std::string lower(SequenceName(seq));
+            for (char& c : lower)
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (lower.find(part) != std::string::npos && Writable(seq + 0x28, 4))
+            {
+                *reinterpret_cast<float*>(seq + 0x28) = speed;
+                any = true;
+            }
+        }
+        return any;
+    }
+
+    // keep the elapsed time (sequence offset +0x48 + AnimData time +0xD0, what Animation_Update 0x00491180
+    // compares with the animation's End key) of the sequences whose file name has `part` at `elapsed`; with `elapsed`
+    // below 0, reads it into `elapsed` instead. Returns whether one is playing.
+    bool HoldSequenceElapsed(TESObjectREFR* ref, const char* part, float& elapsed)
+    {
+        AnimData* anim = IsActor(ref) ? ref->GetAnimData() : nullptr;
+        if (!anim || !part)
+            return false;
+        uint8_t* a = reinterpret_cast<uint8_t*>(anim);
+        if (!Writable(a + 0xD0, 4))
+            return false;
+        float animTime = *reinterpret_cast<float*>(a + 0xD0);
+        bool any = false;
+        for (int i = 0; i < process::kAnimLayers; ++i)
+        {
+            uint8_t* seq = *reinterpret_cast<uint8_t**>(a + kAnimSequences + 4 * i);
+            if (!seq)
+                continue;
+            std::string lower(SequenceName(seq));
+            for (char& c : lower)
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (lower.find(part) == std::string::npos || !Writable(seq + 0x48, 4))
+                continue;
+            float& offset = *reinterpret_cast<float*>(seq + 0x48);
+            if (offset < -1.0e30f)
+                continue;
+            if (elapsed < 0)
+                elapsed = offset + animTime;
+            else
+                offset = elapsed - animTime;
+            any = true;
+        }
+        return any;
+    }
+
+    int RaiseSequencePriority(TESObjectREFR* ref, const char* part, uint8_t priority)
+    {
+        AnimData* anim = IsActor(ref) ? ref->GetAnimData() : nullptr;
+        if (!anim || !part)
+            return 0;
+        uint8_t* a = reinterpret_cast<uint8_t*>(anim);
+        int raised = 0;
+        for (int i = 0; i < process::kAnimLayers; ++i)
+        {
+            uint8_t* seq = *reinterpret_cast<uint8_t**>(a + kAnimSequences + 4 * i);
+            if (!seq)
+                continue;
+            std::string lower(SequenceName(seq));
+            for (char& c : lower)
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (lower.find(part) == std::string::npos)
+                continue;
+            uint32_t n = 0;
+            uint8_t *items = nullptr, *tags = nullptr;
+            if (!SequenceArraysOk(seq, n, items, tags))
+                continue;
+            for (uint32_t k = 0; items && k < n && k < 512; ++k)
+                if (items[k * 0x10 + 0x0D] < priority)
+                {
+                    items[k * 0x10 + 0x0D] = priority;
+                    ++raised;
+                }
+        }
+        return raised;
+    }
+
+    uint32_t g_pipFreezeMs = 1100;
+
+    bool PlaysSequence(TESObjectREFR* ref, const char* part)
+    {
+        AnimData* anim = IsActor(ref) ? ref->GetAnimData() : nullptr;
+        if (!anim || !part)
+            return false;
+        const uint8_t* a = reinterpret_cast<const uint8_t*>(anim);
+        for (int i = 0; i < process::kAnimLayers; ++i)
+        {
+            const char* name = SequenceName(*reinterpret_cast<void* const*>(a + kAnimSequences + 4 * i));
+            std::string lower(name);
+            for (char& c : lower)
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (lower.find(part) != std::string::npos)
+                return true;
+        }
+        return false;
+    }
+
+    uint8_t CrippledLimbs(TESObjectREFR* ref)
+    {
+        static Script* s_script = nullptr;
+        if (!s_script)
+            s_script = Compile("crippled limbs",
+                "float fBits\n"
+                "Begin Function {}\n"
+                "  set fBits to 0\n"
+                "  if GetActorValue PerceptionCondition <= 0\n    set fBits to fBits + 1\n  endif\n"
+                "  if GetActorValue EnduranceCondition <= 0\n    set fBits to fBits + 2\n  endif\n"
+                "  if GetActorValue LeftAttackCondition <= 0\n    set fBits to fBits + 4\n  endif\n"
+                "  if GetActorValue RightAttackCondition <= 0\n    set fBits to fBits + 8\n  endif\n"
+                "  if GetActorValue LeftMobilityCondition <= 0\n    set fBits to fBits + 16\n  endif\n"
+                "  if GetActorValue RightMobilityCondition <= 0\n    set fBits to fBits + 32\n  endif\n"
+                "  if GetActorValue BrainCondition <= 0\n    set fBits to fBits + 64\n  endif\n"
+                "  SetFunctionValue fBits\n"
+                "End\n");
+        if (!s_script || !ref)
+            return 0;
+        float v = Number(s_script, ref);
+        return v >= 0 && v < 128 ? static_cast<uint8_t>(v) : 0;
+    }
+
+    void SetCrippledLimbs(TESObjectREFR* ref, uint8_t bits)
+    {
+        static Script* s_script = nullptr;
+        if (!s_script)
+        {
+            std::string src = "float f0\nfloat f1\nfloat f2\nfloat f3\nfloat f4\nfloat f5\nfloat f6\n"
+                "Begin Function {f0 f1 f2 f3 f4 f5 f6}\n";
+            const char* avs[7] = {"PerceptionCondition", "EnduranceCondition", "LeftAttackCondition",
+                "RightAttackCondition", "LeftMobilityCondition", "RightMobilityCondition", "BrainCondition"};
+            for (int i = 0; i < 7; ++i)
+            {
+                std::string f = "f" + std::to_string(i), av = avs[i];
+                src += "  if " + f + " > 0\n    if GetActorValue " + av + " > 0\n      DamageActorValue " + av +
+                    " 1000\n    endif\n  elseif GetActorValue " + av + " < 100\n    RestoreActorValue " + av +
+                    " 1000\n  endif\n";
+            }
+            src += "End\n";
+            s_script = Compile("set crippled limbs", src.c_str());
+        }
+        if (!g_compiled || !s_script || !ref)
+            return;
+        auto bit = [bits](int i) { return FloatArg((bits >> i) & 1 ? 1.0f : 0.0f); };
+        g_scripts->CallFunctionAlt(s_script, ref, 7, bit(0), bit(1), bit(2), bit(3), bit(4), bit(5), bit(6));
+    }
+
+    // the player's camera (PlayerCharacter_SetFirstPerson 0x00950110; bThirdPerson at +0x64C)
+    bool IsThirdPerson()
+    {
+        return Player() && *(reinterpret_cast<const uint8_t*>(Player()) + 0x64C) != 0;
+    }
+
+    void SetFirstPerson(bool first)
+    {
+        if (Player())
+            reinterpret_cast<bool(__thiscall*)(TESObjectREFR*, bool)>(0x00950110)(Player(), first);
     }
 
     namespace
@@ -546,6 +1146,14 @@ namespace game
             return false;
         }
 
+        uint32_t HarmlessOriginalOf(uint32_t copyId)
+        {
+            for (auto& [original, copy] : g_harmless)
+                if (copy && copy->refID == copyId)
+                    return original;
+            return 0;
+        }
+
         TESForm* HarmlessCopy(TESForm* weapon)
         {
             auto it = g_harmless.find(weapon->refID);
@@ -652,7 +1260,8 @@ namespace game
                 PlayVersions(ref, anims[0] ? anims : g_attackAnim);
                 return;
             }
-            PlayVersions(ref, g_attackAnim);
+            bool aimed = weapon && IsGun(weapon) && g_attackAnimAimed[0] && IsAiming(ref);
+            PlayVersions(ref, aimed ? g_attackAnimAimed : g_attackAnim);
             if (!weapon || !IsGun(weapon) || !CanFire(weapon))
                 return;
             for (uint8_t i = 0; i < shots; ++i)
@@ -664,6 +1273,28 @@ namespace game
             if (weapon && IsThrown(weapon) && CanFire(weapon))
                 g_scripts->CallFunctionAlt(g_fire, ref, 1, weapon);
         }
+    }
+
+    bool EquipOwnWeaponAfterCopy(TESObjectREFR* actor, uint32_t copyId)
+    {
+        uint32_t original = HarmlessOriginalOf(copyId);
+        TESForm* weapon = original ? LookupForm(original) : nullptr;
+        if (!actor || !weapon || ItemCount(actor, weapon) <= 0 || !g_pcEquip)
+            return false;
+        g_scripts->CallFunctionAlt(g_pcEquip, actor, 3, weapon, 0u, 1u);
+        return true;
+    }
+
+    bool EquipWeaponOnBody(TESObjectREFR* body, uint32_t weaponId)
+    {
+        TESForm* weapon = weaponId ? LookupForm(weaponId) : nullptr;
+        if (!body || !weapon || !weapon->IsWeapon() || !g_pcEquip || ItemCount(body, weapon) <= 0)
+            return false;
+        TESObjectWEAP* held = HeldWeapon(body);
+        if (held == weapon)
+            return false;
+        g_scripts->CallFunctionAlt(g_pcEquip, body, 3, weapon, 0u, 1u);
+        return true;
     }
 
     bool AddAndEquip(TESObjectREFR* ref, uint32_t formId, coop::GivenRounds* given)
@@ -1162,6 +1793,20 @@ namespace game
 
     int AnimAction(TESObjectREFR* ref) { return CurrentAction(ref); }
 
+    int KnockedState(TESObjectREFR* ref)
+    {
+        // MiddleHighProcess +0x13C (KNOCK_STATE): pushed, falling, down, getting up
+        auto* process = IsActor(ref) ? static_cast<Actor*>(ref)->baseProcess : nullptr;
+        return process && process->processLevel <= 1 ? reinterpret_cast<const uint8_t*>(process)[0x13C] : 0;
+    }
+
+
+    void KnockOver(TESObjectREFR* ref)
+    {
+        if (g_knockOver && Player() && IsActor(ref))
+            g_scripts->CallFunctionAlt(g_knockOver, Player(), 1, ref);
+    }
+
     void ConsolePrint(const char* text)
     {
         if (g_print && Player())
@@ -1313,6 +1958,53 @@ namespace game
             if (n > 0)
                 used += static_cast<size_t>(n) < size - used ? static_cast<size_t>(n) : size - used - 1;
         }
+    }
+
+    bool MenuOpen(uint32_t menu)
+    {
+        uint32_t ids[addr::kMenuStackSlots] = {};
+        if (!ReadMenuStack(ids))
+            return false;
+        for (uint32_t id : ids)
+            if (id == menu)
+                return true;
+        return false;
+    }
+
+    bool OnlyPauseMenuUp()
+    {
+        uint32_t ids[addr::kMenuStackSlots] = {};
+        if (!ReadMenuStack(ids))
+            return false;
+        bool pause = false;
+        for (uint32_t id : ids)
+        {
+            if (id == 1013)
+                pause = true;
+            else if (id)
+                return false;
+        }
+        const auto* visible = reinterpret_cast<const uint8_t*>(0x011F308F);
+        for (uint32_t id = 1001; id <= 1084; ++id)
+            if (id != 1004 && id != 1013 && visible[id])
+                return false;
+        return pause;
+    }
+
+    // the Pip-Boy is up (inventory, stats or map). Its pages aren't in the menu stack: the per-menu "visible"
+    // bytes, as NVSE's MenuMode reads them (0x011F308F + menu id)
+    bool PipBoyOpen()
+    {
+        const auto* visible = reinterpret_cast<const uint8_t*>(0x011F308F);
+        return visible[1002] || visible[1003] || visible[1023];
+    }
+
+    int GroupByName(const char* name)
+    {
+        for (uint16_t g = 0; g < addr::kAnimGroupCount; ++g)
+            if (const char* n = PlayableGroupName(g); n && _stricmp(n, name) == 0)
+                return g;
+        return -1;
     }
 
     bool QuantityPromptOpen()
@@ -1739,6 +2431,23 @@ namespace game
         *reinterpret_cast<float*>(reinterpret_cast<char*>(rep) + layout::kReputationInfamy) = infamy;
     }
 
+    // the game's own add and remove, for the HUD note and the rank box
+    void ChangeReputation(uint32_t form, float fame, float infamy)
+    {
+        TESForm* rep = LookupForm(form);
+        if (!rep || rep->typeID != kFormType_TESReputation)
+            return;
+        using ChangeFn = void(__thiscall*)(TESForm*, int, float);
+        const float by[2] = {infamy, fame};
+        for (int kind = 1; kind >= 0; --kind)
+        {
+            if (by[kind] > 0)
+                reinterpret_cast<ChangeFn>(addr::kReputationAdd)(rep, kind, by[kind]);
+            else if (by[kind] < 0)
+                reinterpret_cast<ChangeFn>(addr::kReputationRemove)(rep, kind, -by[kind]);
+        }
+    }
+
     void Greet(TESObjectREFR* actor)
     {
         if (g_greet && actor)
@@ -2004,6 +2713,11 @@ namespace game
         return g_makeOptions != 0;
     }
 
+    void Reset3D(TESObjectREFR* actor)
+    {
+        if (g_reset3D && actor)
+            g_scripts->CallFunctionAlt(g_reset3D, actor, 0);
+    }
     void CloseMenu()
     {
         if (g_closeMenu && Player())
@@ -2337,6 +3051,9 @@ namespace game
 
     namespace
     {
+        struct PendingMods { uint32_t refId; uint8_t mods; uint32_t until; };
+        std::vector<PendingMods> g_pendingMods;
+
         void SetWorldWeaponMods(TESObjectREFR* ref, uint8_t mods)
         {
             if (!ref || !ref->baseForm || ref->baseForm->typeID != kFormType_TESObjectWEAP)
@@ -2378,9 +3095,29 @@ namespace game
             return nullptr;
         TESForm* made = result.GetTESForm();
         TESObjectREFR* ref = made ? LookupRef(made->refID) : nullptr;
-        if (ref && mods)
-            SetWorldWeaponMods(ref, mods);
+        if (ref && mods && g_pendingMods.size() < 64)
+            g_pendingMods.push_back({ref->refID, mods, GetTickCount() + 20000});
         return ref;
+    }
+
+    void ApplyPendingWeaponMods()
+    {
+        if (g_pendingMods.empty() || InLoadingScreen())
+            return;
+        uint32_t now = GetTickCount();
+        for (auto it = g_pendingMods.begin(); it != g_pendingMods.end();)
+        {
+            TESObjectREFR* ref = LookupRef(it->refId);
+            if (!ref || static_cast<int32_t>(now - it->until) > 0)
+                it = g_pendingMods.erase(it);
+            else if (Is3DLoaded(ref))
+            {
+                SetWorldWeaponMods(ref, it->mods);
+                it = g_pendingMods.erase(it);
+            }
+            else
+                ++it;
+        }
     }
 
     void MoveItem(TESObjectREFR* ref, float x, float y, float z, float rx, float ry, float rz)
@@ -2443,6 +3180,12 @@ namespace game
 
     std::vector<uint32_t> Teammates() { return FormList(g_teammates, Player()); }
 
+    void SetPersistent(TESObjectREFR* ref, bool on)
+    {
+        if (g_setPersistent && ref)
+            g_scripts->CallFunctionAlt(g_setPersistent, ref, 1, static_cast<uint32_t>(on ? 1 : 0));
+    }
+
     bool IsWaiting(TESObjectREFR* ref) { return ref && Number(g_isWaiting, ref) != 0; }
 
     void SetWaiting(TESObjectREFR* ref, bool waiting)
@@ -2484,6 +3227,13 @@ namespace game
         NVSEArrayVarInterface::Element result;
         return g_isTeammate && ref && IsActor(ref) && g_scripts->CallFunction(g_isTeammate, ref, nullptr, &result, 0) &&
             result.GetNumber() != 0;
+    }
+
+    // make our player let go of what they carry. Decomp: PlayerCharacter_ForcePhysicsGrabDrop 0x0095F6A0
+    void LetGoOfGrab()
+    {
+        if (Player())
+            reinterpret_cast<void(__thiscall*)(TESObjectREFR*)>(0x0095F6A0)(Player());
     }
 
     uint32_t GrabbedItem()
@@ -2746,6 +3496,78 @@ namespace game
 
     bool AiThreadsRunning() { return *reinterpret_cast<const volatile uint8_t*>(addr::kAiThreadsRunning) != 0; }
 
+    // which cut limbs were blown apart (ExtraDismemberedLimbs, extra type 0x5F: its entries at +0x24 / count
+    // +0x28, each {limb index, exploded, ...})
+    uint16_t ExplodedLimbs(TESObjectREFR* ref)
+    {
+        const uint8_t* extra = ref ? reinterpret_cast<const uint8_t*>(ref->extraDataList.GetByType(0x5F)) : nullptr;
+        if (!extra)
+            return 0;
+        auto* const* entries = *reinterpret_cast<const uint8_t* const* const*>(extra + 0x24);
+        uint32_t count = *reinterpret_cast<const uint32_t*>(extra + 0x28);
+        uint16_t mask = 0;
+        for (uint32_t i = 0; entries && i < count && i < 32; ++i)
+            if (entries[i] && entries[i][0] < 15 && entries[i][1])
+                mask |= static_cast<uint16_t>(1u << entries[i][0]);
+        return mask;
+    }
+
+    uint16_t GoneLimbsMask(TESObjectREFR* ref)
+    {
+        const uint8_t* extra = ref ? reinterpret_cast<const uint8_t*>(ref->extraDataList.GetByType(0x5F)) : nullptr;
+        return extra ? *reinterpret_cast<const uint16_t*>(extra + 0x0C) & 0x7FFF : 0;
+    }
+
+    const char* LimbNode(TESObjectREFR* actor, int limb)
+    {
+        if (!IsActor(actor) || limb < 0 || limb >= 15 || !actor->baseForm)
+            return nullptr;
+        void** vtbl = *reinterpret_cast<void***>(actor->baseForm);
+        auto* parts = vtbl ? reinterpret_cast<uint8_t*(__thiscall*)(TESForm*)>(vtbl[0x180 / 4])(actor->baseForm) : nullptr;
+        uint8_t* part = parts ? *reinterpret_cast<uint8_t**>(parts + 0x34 + 4 * limb) : nullptr;
+        return part ? *reinterpret_cast<const char* const*>(part + 0x04) : nullptr;
+    }
+
+    namespace
+    {
+        std::map<uint32_t, uint32_t> g_lastCut;
+    }
+
+    bool CutRecently(const TESObjectREFR* actor, uint32_t ms)
+    {
+        auto it = actor ? g_lastCut.find(actor->refID) : g_lastCut.end();
+        return it != g_lastCut.end() && GetTickCount() - it->second < ms;
+    }
+
+    // cut one limb (body part index 0..14) off a dead character, as the game does when it's shot off:
+    // TESObjectREFR_SetDismembered (0x00572FC0) remembers it, Actor_DismemberLimb (0x008B52A0) takes it off. The part's
+    // type comes from the body part data (actor base vtable +0x180; parts at +0x34; type byte +0x63).
+    bool CutLimb(TESObjectREFR* actor, int limb, bool explode)
+    {
+        if (!IsActor(actor) || limb < 0 || limb >= 15 || !actor->baseForm || !actor->GetNiNode() || InLoadingScreen())
+            return false;
+        if ((GoneLimbsMask(actor) & (1u << limb)))
+            return true;
+        if (!static_cast<Actor*>(actor)->baseProcess)
+            return false;
+        void** vtbl = *reinterpret_cast<void***>(actor->baseForm);
+        auto* parts = vtbl ? reinterpret_cast<uint8_t*(__thiscall*)(TESForm*)>(vtbl[0x180 / 4])(actor->baseForm) : nullptr;
+        uint8_t* part = parts ? *reinterpret_cast<uint8_t**>(parts + 0x34 + 4 * limb) : nullptr;
+        if (part && !(part[0x60] & 8))
+            explode = false;
+        if (!part || !(part[0x60] & 9))
+            return false;
+        int type = part[0x63];
+        reinterpret_cast<void(__thiscall*)(TESObjectREFR*, int, int, int, int, uint8_t)>(0x00572FC0)(actor, limb, 0, 0,
+            limb, explode ? 1 : 0);
+        reinterpret_cast<void(__thiscall*)(TESObjectREFR*, int, int, bool, bool, bool, bool)>(0x008B52A0)(actor, type,
+            limb, explode, false, true, false);
+        if (g_lastCut.size() > 512)
+            g_lastCut.clear();
+        g_lastCut[actor->refID] = GetTickCount();
+        return true;
+    }
+
     uint16_t LimbsGone(TESObjectREFR* ref)
     {
         float mask = ref ? Number(g_limbsGone, ref) : 0;
@@ -2823,6 +3645,21 @@ namespace game
                 LOG_INFO("Idles: not playing %08X on copies (it has a list of children, which crashed JIP's PlayIdleEx)",
                     idleId);
             return false;
+        }
+        // not while its animation data is rebuilt (JIP PlayIdleEx crashes in Animation_SpecialIdleAuto)
+        AnimData* anim = Is3DLoaded(ref) ? ref->GetAnimData() : nullptr;
+        if (!anim || !Writable(reinterpret_cast<uint8_t*>(anim) + 4, 4) ||
+            *reinterpret_cast<TESObjectREFR**>(reinterpret_cast<uint8_t*>(anim) + 4) != ref)
+            return false;
+        {
+            std::lock_guard<std::mutex> lock(g_movedMx);
+            auto it = g_movedAt.find(RefId(ref));
+            if (it != g_movedAt.end())
+            {
+                if (GetTickCount() - it->second < 1500)
+                    return false;
+                g_movedAt.erase(it);
+            }
         }
         g_scripts->CallFunctionAlt(g_playIdle, ref, 1, idle);
         return true;
@@ -4337,10 +5174,65 @@ namespace game
             g_console->RunScriptLine2(line.c_str(), actor, true);
     }
 
+    namespace
+    {
+        // MiddleHighProcess +0x138: the actor's character controller; its collision object at +0x594 (a bhkWorldObject:
+        // the havok object at +8, its collision filter info at +0x2C: layer in the low 7 bits, system group in the top
+        // 16). bhkCharacterController SetCollisionFilter 0x00810FF0 sets it and updates the world's pairs
+        uint32_t* ControllerFilter(TESObjectREFR* actor, void** controller)
+        {
+            BaseProcess* process = IsActor(actor) ? static_cast<Actor*>(actor)->baseProcess : nullptr;
+            if (!process || process->processLevel > 1)
+                return nullptr;
+            void* ctrl = At<void*>(process, 0x138);
+            void* object = ctrl ? At<void*>(ctrl, 0x594) : nullptr;
+            void* havok = object ? At<void*>(object, 8) : nullptr;
+            if (!havok || !Writable(static_cast<uint8_t*>(havok) + 0x2C, 4))
+                return nullptr;
+            *controller = ctrl;
+            return reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(havok) + 0x2C);
+        }
+    }
+
+    bool SetPassThrough(TESObjectREFR* actor, bool through)
+    {
+        void* ctrl = nullptr;
+        void* ours = nullptr;
+        uint32_t* filter = ControllerFilter(actor, &ctrl);
+        uint32_t* mine = ControllerFilter(Player(), &ours);
+        if (!filter || !mine)
+            return false;
+        uint32_t group = *mine & 0xFFFF0000u, now = *filter & 0xFFFF0000u;
+        uint32_t to = now;
+        if (through && group && now != group)
+        {
+            g_ownGroups[actor->refID] = now;
+            to = group;
+        }
+        else if (!through && now == group)
+        {
+            auto own = g_ownGroups.find(actor->refID);
+            if (own == g_ownGroups.end())
+                return true;
+            to = own->second;
+            g_ownGroups.erase(own);
+        }
+        if (to == now)
+            return true;
+        reinterpret_cast<void(__thiscall*)(void*, uint32_t)>(0x00810FF0)(ctrl, (*filter & 0xFFFFu) | to);
+        LOG_DEBUG("%08X %s our player (collision group %u, was %u)", actor->refID,
+            through ? "passes through" : "collides with", to >> 16, now >> 16);
+        return true;
+    }
+
     void SetCollision(TESObjectREFR* actor, bool on)
     {
         if (g_compiled && g_collision && actor)
             g_scripts->CallFunctionAlt(g_collision, actor, 1, static_cast<uint32_t>(on ? 1 : 0));
+        // SetCollisionFilter (0x810FF0) puts a controller back after ToggleObjectCollision
+        void* ctrl = nullptr;
+        if (uint32_t* filter = on ? ControllerFilter(actor, &ctrl) : nullptr)
+            reinterpret_cast<void(__thiscall*)(void*, uint32_t)>(0x00810FF0)(ctrl, *filter);
     }
 
     void ShowReviveBar(const std::string& text)

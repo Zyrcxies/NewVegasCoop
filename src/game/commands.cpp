@@ -295,10 +295,26 @@ namespace game
         constexpr uint32_t kOwnUseTalkerMs = 15000;
         TESObjectREFR* g_ownUseTalkNow = nullptr;
 
+        // a line typed in the console (open, 0x11DEA2E, and its script one made while playing, not a plugin's): the
+        // player's own, not a quest's
+        bool TypedInConsole(const Script* script)
+        {
+            return script && (script->refID == 0 || (script->refID >> 24) == 0xFF) && !g_ourScripts.count(script) &&
+                *reinterpret_cast<const uint8_t*>(0x011DEA2E) != 0;
+        }
+
         template <int I>
         bool WatchedCommand(COMMAND_ARGS)
         {
             const Watched& w = g_watched[I];
+            if (thisObj && thisObj == Player() && TypedInConsole(scriptObj))
+            {
+                static int s_logged = 0;
+                if (s_logged++ < 10)
+                    LOG_INFO("Scripted: %s typed in the console on our player: ours alone", w.name);
+                return w.original(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
+                    opcodeOffsetPtr);
+            }
             coop::UseCommandFacts facts;
             facts.replaying = g_holdPlayerEffects != 0;
             facts.onOurPlayer = !w.popup && thisObj && thisObj == Player();
@@ -575,6 +591,22 @@ namespace game
         if (it == g_playGroupScripts.end())
             it = g_playGroupScripts.emplace(key, Compile("play group", std::string("Begin Function {}\n  PlayGroup ") +
                 name + (init ? " 1" : " 0") + "\nEnd\n")).first;
+        if (!it->second)
+            return false;
+        g_scripts->CallFunctionAlt(it->second, ref, 0);
+        return true;
+    }
+
+    bool PlayLayerGroup(TESObjectREFR* ref, uint16_t group)
+    {
+        static std::map<uint16_t, Script*> s_scripts;
+        const char* name = PlayableGroupName(group);
+        if (!ref || !name)
+            return false;
+        auto it = s_scripts.find(group);
+        if (it == s_scripts.end())
+            it = s_scripts.emplace(group, Compile("play layer group", std::string("Begin Function {}\n  PlayGroupAlt ") +
+                name + " 1\nEnd\n")).first;
         if (!it->second)
             return false;
         g_scripts->CallFunctionAlt(it->second, ref, 0);

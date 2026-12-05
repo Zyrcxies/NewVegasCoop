@@ -54,6 +54,7 @@ namespace game
         Script* g_noTalk = nullptr;
         Script* g_fire = nullptr;
         std::array<Script*, coop::kAttackVersions> g_attackAnim{};
+        std::array<Script*, coop::kAttackVersions> g_attackAnimAimed{};
         std::array<Script*, coop::kAttackVersions> g_throwAnim{};
         std::array<Script*, coop::kAttackVersions> g_mineAnim{};
         Script* g_placeAt = nullptr;
@@ -163,6 +164,7 @@ namespace game
         Script* g_disableControl = nullptr;
         Script* g_loadingScreen = nullptr;
         Script* g_aiState = nullptr;
+        Script* g_knockOver = nullptr;
         Script* g_print = nullptr;
         Script* g_openState = nullptr;
         Script* g_setOpen = nullptr;
@@ -232,6 +234,8 @@ namespace game
         Script* g_pcAddPackage = nullptr;
         Script* g_pcRemovePackage = nullptr;
         Script* g_teammates = nullptr;
+        Script* g_setPersistent = nullptr;
+        Script* g_reset3D = nullptr;
         Script* g_isWaiting = nullptr;
         Script* g_setWaiting = nullptr;
         Script* g_followPackage = nullptr;
@@ -379,6 +383,7 @@ namespace game
             "  PlaceAtCell rForm 1 rWhere fX fY fZ\n"
             "End\n");
         g_attackAnim = CompileVersions("attack animation", "AttackRight");
+        g_attackAnimAimed = CompileVersions("aimed attack animation", "AttackRightIS");
         g_rounds = Compile("rounds",
             "int iRounds\n"
             "Begin Function {}\n"
@@ -1724,6 +1729,15 @@ namespace game
             "Begin Function {}\n"
             "  SetFunctionValue GetPlayerTeammate\n"
             "End\n");
+        g_reset3D = Compile("reset 3D",
+            "Begin Function {}\n"
+            "  Reset3DState\n"
+            "End\n");
+        g_setPersistent = Compile("set persistent",
+            "int iOn\n"
+            "Begin Function {iOn}\n"
+            "  SetPersistent iOn\n"
+            "End\n");
         g_teammates = Compile("teammates",
             "array_var aTeam\n"
             "Begin Function {}\n"
@@ -1984,6 +1998,11 @@ namespace game
             "Begin Function {}\n"
             "  set rItem to GetPlayerGrabbedRef\n"
             "  SetFunctionValue rItem\n"
+            "End\n");
+        g_knockOver = Compile("knock over",
+            "ref rWho\n"
+            "Begin Function {rWho}\n"
+            "  PushActorAway rWho 1\n"
             "End\n");
         g_disable = Compile("disable",
             "Begin Function {}\n"

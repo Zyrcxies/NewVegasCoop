@@ -27,6 +27,8 @@
 #include "dev/dump_game.h"
 #include "dev/reg_watch.h"
 #include "dev/second_copy.h"
+#include "game/path_avoid_fix.h"
+#include "game/havok_clip_fix.h"
 #include "coop/party_perks.h"
 #include "game/addresses.h"
 #include "game/far_cells.h"
@@ -37,6 +39,8 @@
 #include "game/perk_menu.h"
 #include "game/remove_all_items.h"
 #include "game/inspector.h"
+#include "game/ragdoll.h"
+#include "game/puppet.h"
 #include "game/mirror.h"
 #include "game/mover.h"
 #include "game/companions.h"
@@ -207,8 +211,8 @@ namespace
         if (g_missingPlugins.empty())
             return false;
         game::ShowMessage("Co-op can't start: " + g_missingPlugins + (g_missingPlugins.find(',') == std::string::npos ?
-            " isn't" : " aren't") + " installed (or didn't load). Co-op needs JIP LN NVSE, kNVSE and Real Time Menus "
-            "in Fallout New Vegas\\Data\\NVSE\\Plugins. Install them, then restart the game.");
+            " isn't" : " aren't") + " installed (or didn't load). Co-op needs JIP LN NVSE, JohnnyGuitar NVSE, kNVSE "
+            "and Real Time Menus in Fallout New Vegas\\Data\\NVSE\\Plugins. Install them, then restart the game.");
         return true;
     }
 
@@ -1034,7 +1038,8 @@ namespace
             TESObjectREFR* ref = game::LookupRef(id);
             if (ref && game::IsActor(ref) && ref != game::Player())
             {
-                game::Remove(ref);
+                game::SetEnabled(ref, false);
+                game::SetPersistent(ref, true);
                 ++removed;
             }
             else if (ref)
@@ -1042,7 +1047,7 @@ namespace
         }
         if (!leftover.empty())
             LOG_INFO("Removed %zu co-op character(s) left in the save (friends', copies of the host's NPCs; %zu "
-                "listed)", removed, leftover.size());
+                "listed): disabled, not deleted", removed, leftover.size());
         game::NoteMadeCharacters({});
         g_notedMade.clear();
         g_worldLoaded = true;
@@ -2058,6 +2063,8 @@ namespace
             game::KeepVatsFeel();
         if (g_config.borderless)
             display::Update();
+        game::InstallPathAvoidFix();
+        game::InstallHavokClipFix();
         dev::EveryFrame();
         LARGE_INTEGER start, end;
         QueryPerformanceCounter(&start);
@@ -2133,6 +2140,17 @@ namespace
     void EveryFrameWork()
     {
         game::FaceToneFrame();
+        {
+            static int s_tone = -1;
+            if (s_tone != (g_config.faceTone ? 1 : 0))
+            {
+                s_tone = g_config.faceTone ? 1 : 0;
+                game::SetFaceRemakes(g_config.faceTone);
+                LOG_INFO("Looks: skin-tone head remakes %s", g_config.faceTone ? "on" : "off (FaceTone=0)");
+            }
+            if (game::InLoadingScreen() || g_hasTravel)
+                game::HoldFaceRemakes(GetTickCount() + 5000);
+        }
         if (g_loadWatch)
             WatchLoading();
         g_coop.Update();
@@ -2194,6 +2212,18 @@ namespace
             g_startSoon = false;
             g_nextIntroCheck = now + 2000;
             TryStartCoop();
+        }
+
+        {
+            static bool s_pausedForLoad = false;
+            bool loading = game::InLoadingScreen();
+            if (loading != s_pausedForLoad)
+            {
+                s_pausedForLoad = loading;
+                LOG_DEBUG("Loading screen %s: the world work %s", loading ? "up" : "gone", loading ? "waits" : "goes on");
+            }
+            if (loading)
+                return;
         }
 
         for (const game::Hit& hit : game::TakeHits())
@@ -2264,13 +2294,28 @@ namespace
             s_maxHealth = game::MaxHealth(game::Player());
             if (g_downed)
                 s_health = 0;
-            g_coop.SetMyHealth(s_health, s_maxHealth);
+            static uint8_t s_crippled = 0;
+            static uint32_t s_nextCrippledCheck = 0;
+            if (coop::IsDue(now, s_nextCrippledCheck))
+            {
+                s_nextCrippledCheck = now + 500;
+                s_crippled = game::CrippledLimbs(game::Player());
+            }
+            g_coop.SetMyHealth(s_health, s_maxHealth, s_crippled);
         }
 
         coop::Pose me;
         if (!game::GetPose(game::Player(), me))
             return;
         me.flags = game::StanceFlags(game::Player());
+        if ((me.flags & coop::Pose::kWeaponOut) && game::IsAiming(game::Player()))
+            me.flags |= coop::Pose::kAiming;
+        if ((me.flags & coop::Pose::kWeaponOut) && game::IsBlocking(game::Player()))
+            me.flags |= coop::Pose::kBlocking;
+        if (game::PipBoyOpen())
+            me.flags |= coop::Pose::kPipBoy;
+        if (game::IsThirdPerson())
+            me.flags |= coop::Pose::kThirdPerson;
         me.moves = game::MovementFlags(game::Player());
         if (game::IsJumping(game::Player()))
             me.moves |= coop::moves::kJump;
@@ -2392,10 +2437,14 @@ namespace
         if (g_coop.GetRole() == coop::Role::Host)
             KillFriendsKills(now);
         if (g_coop.GetRole() == coop::Role::Host)
+        {
             g_npcs.Share(g_coop, now, me, g_standIns);
+            g_npcs.UpdateBodies(g_coop, me, now);
+        }
         else if (g_coop.InGame())
         {
             g_npcs.Update(g_coop, now, me, g_standIns);
+            g_npcs.UpdateBodies(g_coop, me, now);
             g_npcs.CheckDesyncs(g_coop, now, me);
             for (const net::NpcAttack& attack : g_coop.TakeNpcAttacks())
                 g_npcs.Attack(attack.ref, attack.shots, attack.reload, attack.release);
@@ -2417,7 +2466,14 @@ namespace
         g_partClock.Done(kPartDoors);
         g_containers.Update(g_coop, now, g_npcs);
         g_partClock.Done(kPartContainers);
-        g_items.Update(g_coop, now);
+        {
+            static uint32_t s_itemsHeldUntil = 0;
+            if (g_hasTravel || game::InLoadingScreen())
+                s_itemsHeldUntil = now + 2000;
+            if (static_cast<int32_t>(now - s_itemsHeldUntil) >= 0)
+                g_items.Update(g_coop, now);
+        }
+        game::ApplyPendingWeaponMods();
         g_partClock.Done(kPartItems);
         g_quests.Update(g_coop, now);
         g_objects.Update(g_coop, now);
@@ -2565,13 +2621,14 @@ namespace
                 "NO: the game can run out of memory and crash");
             g_warnNoLargeAddress = !a.large;
             const std::pair<const wchar_t*, const char*> kNeeded[] = {{L"jip_nvse.dll", "JIP LN NVSE"},
+                {L"johnnyguitar.dll", "JohnnyGuitar NVSE"},
                 {L"kNVSE.dll", "kNVSE"}, {L"RealTimeMenus.dll", "Real Time Menus"}};
             for (const auto& [dll, name] : kNeeded)
                 if (GetModuleHandleW(dll))
                     LOG_INFO("Found %ls", dll);
                 else
                 {
-                    LOG_ERROR("%ls is missing: install it (JIP LN NVSE, kNVSE and Real Time Menus are needed for "
+                    LOG_ERROR("%ls is missing: install it (JIP LN NVSE, JohnnyGuitar NVSE, kNVSE and Real Time Menus are needed for "
                         "co-op)", dll);
                     g_missingPlugins += std::string(g_missingPlugins.empty() ? "" : ", ") + name;
                 }
@@ -2584,8 +2641,14 @@ namespace
             g_terminals.Install(g_coop, g_progress);
             game::InstallFarCellGuard();
             game::InstallFarInteriorGuard();
+            if (!game::InstallPackageGuard())
+                LOG_WARN("NPCs: the game's package radius call isn't as expected; not guarded");
             if (!game::InstallDetectionNearFriends())
                 LOG_WARN("Detection: the game's code isn't as expected; NPCs near a friend far away won't notice them");
+            if (game::InstallLoadFormGuard())
+                LOG_INFO("Saves: loading checks the forms it replaces (hooked BGSSaveLoadGame::ClearForm's call)");
+            else
+                LOG_WARN("Saves: ClearForm's call in LoadGame isn't as expected; not guarded");
             if (game::InstallAllyDetectionSkip())
                 LOG_INFO("Sneak: other players' characters don't count as seeing you (hooked the sneak meter's teammate check)");
             else
