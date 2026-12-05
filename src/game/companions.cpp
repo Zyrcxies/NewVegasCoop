@@ -49,6 +49,7 @@ namespace game
         SetWaiting(ref, false);
         GivePackage(ref, p.form);
         m_assigned[id] = playerId;
+        m_leaderNames[id] = coop.NameOf(playerId);
         LOG_INFO("Companions: %s (%08X) now follows %s", Name(ref), id, coop.NameOf(playerId).c_str());
     }
 
@@ -68,6 +69,8 @@ namespace game
             Release(m_assigned.begin()->first, "co-op over");
         m_packages.clear();
         m_known.clear();
+        m_awaiting.clear();
+        m_leaderNames.clear();
     }
 
     void Companions::Update(coop::Coop& coop, const StandIns& standIns, uint32_t now)
@@ -127,13 +130,25 @@ namespace game
                 Follow(id, m_lineFrom, coop, standIns);
                 a = m_assigned.find(id);
             }
+            if (auto w = m_awaiting.find(id); a == m_assigned.end() && w != m_awaiting.end())
+                for (const auto& [playerId, remote] : coop.Remotes())
+                    if (remote.name == w->second && standIns.Character(playerId))
+                    {
+                        LOG_INFO("Companions: %s (%08X) goes back to %s, who is back", Name(ref), id, remote.name.c_str());
+                        m_awaiting.erase(w);
+                        Follow(id, playerId, coop, standIns);
+                        a = m_assigned.find(id);
+                        break;
+                    }
             if (a != m_assigned.end())
             {
-                TESObjectREFR* leader = standIns.Character(a->second);
+                TESObjectREFR* leader = coop.Remotes().count(a->second) ? standIns.Character(a->second) : nullptr;
                 auto p = m_packages.find(a->second);
                 if (!leader)
                 {
-                    Release(id, "their player has gone");
+                    auto n = m_leaderNames.find(id);
+                    m_awaiting[id] = n != m_leaderNames.end() ? n->second : coop.NameOf(a->second);
+                    Release(id, "their player has gone; back to them when they rejoin");
                     a = m_assigned.end();
                 }
                 else if (p == m_packages.end() || p->second.target != RefId(leader))
@@ -150,6 +165,8 @@ namespace game
                 coop::kHostPlayerId;
             states.push_back({id, leader});
         }
+        for (auto it = m_awaiting.begin(); it != m_awaiting.end();)
+            it = now_.count(it->first) ? std::next(it) : m_awaiting.erase(it);
         std::vector<uint32_t> gone;
         for (const auto& [id, player] : m_assigned)
             if (!now_.count(id))

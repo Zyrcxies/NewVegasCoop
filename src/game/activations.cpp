@@ -1,5 +1,6 @@
 // New Vegas Co-op by Zyrcxies (https://github.com/Zyrcxies/NewVegasCoop). Reusing this code? See LICENSE: credit and the same license are required.
 
+#include "game/far_interior.h"
 #include "game/activations.h"
 
 #include "coop/clock.h"
@@ -45,12 +46,56 @@ namespace game
         return coop::HostRunsQuestsOf(id, m_loadOrder, m_coop->QuestMods());
     }
 
+    void Activations::ShareNpcVars(uint32_t now)
+    {
+        if (!coop::IsDue(now, m_nextNpcVars))
+            return;
+        m_nextNpcVars = now + 1000;
+        if (m_npcVarsJoins != m_coop->Joins() || m_npcVars.size() > 2048)
+            m_npcVars.clear();
+        m_npcVarsJoins = m_coop->Joins();
+        if (m_coop->Remotes().empty())
+            return;
+        NearbyActors(m_npcs);
+        size_t sent = 0;
+        std::vector<std::pair<uint32_t, uint64_t>> vars;
+        for (TESObjectREFR* npc : m_npcs)
+        {
+            uint32_t ref = RefId(npc);
+            if (npc == Player() || net::IsMadeWhilePlaying(ref) || sent >= 32)
+                continue;
+            vars.clear();
+            ReadRefVars(npc, vars);
+            if (vars.empty())
+                continue;
+            auto& last = m_npcVars[ref];
+            if (last == vars)
+                continue;
+            last = vars;
+            m_coop->SendRefVars(net::RefVars{ref, vars});
+            ++sent;
+        }
+    }
+
+    void Activations::WatchVars(uint32_t ref, uint32_t now)
+    {
+        if (m_watchedVars.size() >= 64 && !m_watchedVars.count(ref))
+            return;
+        m_watchedVars[ref].until = now + 60000;
+    }
+
     void Activations::Replay(const net::ActivatorUse& use)
     {
         bool host = m_coop->GetRole() == coop::Role::Host;
         std::string who = m_coop->NameOf(use.player);
         TESObjectREFR* ref = Ours(use.ref) ? LookupRef(use.ref) : nullptr;
         bool ok = UsedLikeActivator(ref);
+        if (ok && ref->baseForm->typeID == kFormType_TESObjectACTI &&
+            *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(ref->baseForm) + 0x80))
+        {
+            LOG_DEBUG("Activations: %s drank from %08X (a water source): theirs alone, not replayed", who.c_str(), use.ref);
+            return;
+        }
         if (ok && host)
         {
             coop::Pose them, it;
@@ -157,6 +202,7 @@ namespace game
         else if (m_coop->GetRole() == coop::Role::Host)
             RunQuestCommands(now);
         UpdateOwnUseLock(now, InDialogue());
+        bool host = m_coop->GetRole() == coop::Role::Host;
         for (uint32_t ref : TakeActivations())
         {
             if (!Ours(ref))
@@ -164,9 +210,89 @@ namespace game
             ++m_used;
             LOG_INFO("Activations: we used %08X", ref);
             m_coop->SendActivatorUse({0, ref});
+            if (host)
+                WatchVars(ref, now);
         }
         for (const net::ActivatorUse& use : m_coop->TakeActivatorUses())
+        {
             Replay(use);
+            if (host)
+                WatchVars(use.ref, now);
+        }
+        if (host && coop::IsDue(now, m_nextVarsLook))
+        {
+            m_nextVarsLook = now + 500;
+            for (auto it = m_watchedVars.begin(); it != m_watchedVars.end();)
+            {
+                TESObjectREFR* ref = LookupRef(it->first);
+                if (!ref || static_cast<int32_t>(now - it->second.until) >= 0)
+                {
+                    it = m_watchedVars.erase(it);
+                    continue;
+                }
+                std::vector<std::pair<uint32_t, uint64_t>> vars;
+                ReadRefVars(ref, vars);
+                if (!vars.empty() && vars != it->second.last)
+                {
+                    it->second.last = vars;
+                    m_coop->SendRefVars(net::RefVars{it->first, vars});
+                    ++m_varsSent;
+                    LOG_DEBUG("Activations: %08X's script variables changed; sent to the friends (%zu)", it->first,
+                        vars.size());
+                }
+                ++it;
+            }
+        }
+        if (host)
+        {
+            ShareNpcVars(now);
+            coop::Pose me;
+            bool haveMe = GetPose(Player(), me);
+            for (const auto& [id, remote] : m_coop->Remotes())
+            {
+                coop::Pose at;
+                if (!haveMe || !remote.motion.Newest(at))
+                    continue;
+                auto seen = m_friendSpace.find(id);
+                if ((seen == m_friendSpace.end() || seen->second != at.space) &&
+                    (at.space == me.space || IsInteriorPlace(at.space)))
+                    m_cellVarsAt[at.space] = now + 3000, m_npcVars.clear();
+                m_friendSpace[id] = at.space;
+            }
+            for (auto it = m_friendSpace.begin(); it != m_friendSpace.end();)
+                it = m_coop->Remotes().count(it->first) ? std::next(it) : m_friendSpace.erase(it);
+            for (auto due = m_cellVarsAt.begin(); due != m_cellVarsAt.end();)
+            {
+                if (!coop::IsDue(now, due->second))
+                {
+                    ++due;
+                    continue;
+                }
+                uint32_t space = due->first;
+                due = m_cellVarsAt.erase(due);
+                size_t sent = 0;
+                std::vector<std::pair<uint32_t, uint64_t>> vars;
+                for (uint32_t id : ScriptedObjectsIn(space, 96))
+                {
+                    vars.clear();
+                    ReadRefVars(LookupRef(id), vars);
+                    if (vars.empty())
+                        continue;
+                    m_coop->SendRefVars(net::RefVars{id, vars});
+                    ++sent;
+                }
+                if (sent)
+                    LOG_INFO("Activations: a friend came into a place we run; sent the script variables of %zu objects here",
+                        sent);
+            }
+        }
+        if (!host)
+            for (const net::RefVars& m : m_coop->TakeRefVars())
+                if (TESObjectREFR* ref = LookupRef(m.ref))
+                {
+                    WriteRefVars(ref, m.vars);
+                    LOG_DEBUG("Activations: %08X's script variables set to the host's (%zu)", m.ref, m.vars.size());
+                }
         if (coop::IsDue(now, m_nextLog))
         {
             if (m_nextLog && (m_used || m_replayed || m_refused || m_questRun))

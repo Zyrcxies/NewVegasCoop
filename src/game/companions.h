@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <map>
+#include <string>
 #include <set>
 
 class TESForm;
@@ -28,6 +29,8 @@ namespace game
         struct Package { TESForm* form = nullptr; uint32_t target = 0; };
         std::map<uint8_t, Package> m_packages;
         std::set<uint32_t> m_known;
+        std::map<uint32_t, std::string> m_leaderNames;
+        std::map<uint32_t, std::string> m_awaiting;
         uint8_t m_lineFrom = 0;
         uint32_t m_lineAt = 0, m_nextLook = 0;
     };

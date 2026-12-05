@@ -119,6 +119,7 @@ void Config::LoadPlayer(const std::string& path)
         Write(path, "iFeedSeconds", feedSeconds);
         Write(path, "bShowAddress", showAddress);
         Write(path, "bFarAreas", farAreas);
+        Write(path, "bPlayersCollide", playersCollide);
         WriteSwitches(path);
     }
     auto flag = [&](const char* key, bool now) {
@@ -280,6 +281,7 @@ Config Config::Load(const std::string& iniPath)
     c.chatSpeechVolume = Number(Read(iniPath, "ChatSpeechVolume", "80"), 0, 100, 80);
     c.chatKey = Number(Read(iniPath, "ChatKey", "21"), 1, 255, 21);
     c.labChannel = Read(iniPath, "LabChannel", "0") == "1";
+    c.faceTone = Read(iniPath, "FaceTone", "1") != "0";
     {
         std::string level = Read(iniPath, "LogLevel", "debug");
         Log::SetLevel(level == "info" ? LogLevel::Info : level == "warn" ? LogLevel::Warn : LogLevel::Debug);

@@ -440,6 +440,33 @@ namespace coop
             return;
         }
 
+        if (type == MsgType::FriendVarWrite)
+        {
+            net::FriendVarWrite m;
+            if (player.joined && Decode(r, m) && m_friendVarWrites.size() < 256)
+                m_friendVarWrites.push_back(m);
+            return;
+        }
+
+        if (type == MsgType::PlayerIdle)
+        {
+            net::PlayerIdle m;
+            if (!Decode(r, m))
+                return;
+            m.playerId = player.id;
+            SendToJoined(Encode(m), true, peer);
+            m_remotes[player.id].idle = m.idle;
+            return;
+        }
+
+        if (type == MsgType::NpcPush)
+        {
+            net::NpcPush m;
+            if (player.joined && Decode(r, m) && m_npcPushes.size() < 64)
+                m_npcPushes.push_back(m);
+            return;
+        }
+
         if (type == MsgType::PlayerGear)
         {
             PlayerGear gear;
@@ -461,6 +488,7 @@ namespace coop
             RemotePlayer& remote = m_remotes[player.id];
             remote.health = m.health;
             remote.maxHealth = m.maxHealth;
+            remote.crippled = m.crippled;
             return;
         }
 
@@ -469,6 +497,14 @@ namespace coop
             std::vector<uint32_t> m;
             if (DecodeTravelMarkers(r, m) && m_travelMarkers.size() + m.size() <= kMaxQueuedMarkers)
                 m_travelMarkers.insert(m_travelMarkers.end(), m.begin(), m.end());
+            return;
+        }
+
+        if (type == MsgType::ShownMarkers)
+        {
+            std::vector<uint32_t> m;
+            if (DecodeShownMarkers(r, m) && m_shownMarkers.size() + m.size() <= kMaxQueuedMarkers)
+                m_shownMarkers.insert(m_shownMarkers.end(), m.begin(), m.end());
             return;
         }
 
@@ -568,18 +604,16 @@ namespace coop
             TalkState m;
             if (!Decode(r, m))
                 return;
-            bool wasBusy = m_talk.Busy();
-            uint8_t wasTalker = m_talk.Talker();
+            int other = m_talk.TalkerOf(m.npc, player.id);
             if (!m_talk.Report(player.id, m.talking, m.npc))
             {
-                LOG_INFO("Dialogue: %s started a conversation while %s is talking: refused", player.name.c_str(),
-                    NameOf(m_talk.Talker()).c_str());
+                LOG_INFO("Dialogue: %s started a conversation with %08X while %s talks to them: refused",
+                    player.name.c_str(), m.npc, NameOf(static_cast<uint8_t>(other)).c_str());
                 return SendTalk(peer);
             }
             LOG_INFO("Dialogue: %s %s (%08X)", player.name.c_str(), m.talking ? "is talking" : "stopped talking",
                 m.npc);
-            if (m_talk.Busy() != wasBusy || m_talk.Talker() != wasTalker || m.talking)
-                SendTalk(0);
+            SendTalkOf(player.id, 0);
             return;
         }
 
@@ -588,7 +622,7 @@ namespace coop
             Subtitle m;
             if (!Decode(r, m))
                 return;
-            if (!m_talk.Busy() || m_talk.Talker() != player.id)
+            if (!m_talk.IsTalking(player.id))
                 return;
             m.playerId = player.id;
             SendToJoined(Encode(m), true, peer);
@@ -602,8 +636,8 @@ namespace coop
             DialogueLine m;
             if (!Decode(r, m))
                 return;
-            if (!m_talk.Busy() || m_talk.Talker() != player.id)
-                return LOG_WARN("Dialogue: a line from %s, who isn't the one talking; ignored", player.name.c_str());
+            if (!m_talk.IsTalking(player.id))
+                return LOG_WARN("Dialogue: a line from %s, who isn't talking; ignored", player.name.c_str());
             if (m_dialogueLines.size() >= kMaxQueuedItemChanges)
                 return LOG_WARN("Dialogue: too many lines from %s at once; dropped one", player.name.c_str());
             m_dialogueLines.push_back({player.id, m});
@@ -662,6 +696,52 @@ namespace coop
             m.player = player.id;
             HeardModAnims(m.player, m.paths);
             SendToJoined(Encode(m), true, peer);
+            return;
+        }
+
+        if (type == MsgType::RefEnables)
+        {
+            std::vector<RefEnable> m;
+            if (!player.joined || !Decode(r, m))
+                return;
+            if (m_friendEnables.size() + m.size() <= kMaxQueuedQuests)
+                m_friendEnables.insert(m_friendEnables.end(), m.begin(), m.end());
+            return;
+        }
+
+        if (type == MsgType::NpcLimbs)
+        {
+            net::NpcLimbs l;
+            if (!player.joined || !Decode(r, l))
+                return;
+            if (m_limbReports.size() < 64)
+                m_limbReports.push_back(l);
+            return;
+        }
+
+        if (type == MsgType::NpcPose)
+        {
+            net::NpcPose p;
+            if (!player.joined || !Decode(r, p))
+                return;
+            auto same = std::find_if(m_npcPoses.begin(), m_npcPoses.end(), [&](const net::NpcPose& q) { return q.ref == p.ref; });
+            if (same != m_npcPoses.end())
+                *same = p;
+            else if (m_npcPoses.size() < 64)
+                m_npcPoses.push_back(p);
+            SendToJoined(Encode(p), false, peer);
+            return;
+        }
+
+        if (type == MsgType::ItemGrab)
+        {
+            net::ItemGrab g;
+            if (!player.joined || !Decode(r, g))
+                return;
+            g.player = player.id;
+            if (m_grabsByOthers.size() < 32)
+                m_grabsByOthers.push_back(g.ref);
+            SendToJoined(Encode(g), true, peer);
             return;
         }
 
@@ -937,11 +1017,41 @@ namespace coop
         if (type == MsgType::Hit)
         {
             Hit hit;
-            if (!Decode(r, hit) || hit.targetRef == 0 || !(hit.damage > 0) || hit.damage > kMaxHitDamage)
+            // a death report (killed, no damage: it died here of something else) counts too
+            if (!Decode(r, hit) || hit.targetRef == 0 || !(hit.damage > 0 || (hit.killed && hit.damage == 0)) ||
+                hit.damage > kMaxHitDamage)
                 return;
             if (m_hits.size() >= kMaxQueuedHits)
                 return LOG_WARN("Too many hits from %s at once, dropped one", player.name.c_str());
             m_hits.push_back({player.id, hit.targetRef, hit.damage, hit.killed});
+            return;
+        }
+
+        if (type == MsgType::WorldCommand)
+        {
+            net::WorldCommand m;
+            if (player.joined && Decode(r, m) && net::FriendMaySend(m.kind) && m_worldCommands.size() < 64)
+            {
+                if (m.kind == net::WorldCommandKind::StartCombat || m.kind == net::WorldCommandKind::PlaceAtMe)
+                    m.d = player.id;
+                m_worldCommands.push_back(m);
+            }
+            return;
+        }
+
+        if (type == MsgType::QuestItems)
+        {
+            net::QuestItems m;
+            if (player.joined && Decode(r, m) && m_questItems.size() < 16)
+                m_questItems.push_back(std::move(m));
+            return;
+        }
+
+        if (type == MsgType::TerminalState)
+        {
+            net::TerminalState m;
+            if (player.joined && Decode(r, m) && m_terminals.size() < 256)
+                m_terminals.push_back(m);
             return;
         }
 
@@ -1225,9 +1335,7 @@ namespace coop
             TalkState m;
             if (!Decode(r, m))
                 return;
-            m_talk.Clear();
-            if (m.talking)
-                m_talk.Report(m.playerId, true, m.npc);
+            m_talk.Set(m.playerId, m.talking, m.npc);
         }
         else if (type == MsgType::Greet)
         {
@@ -1246,6 +1354,12 @@ namespace coop
             std::vector<uint32_t> m;
             if (DecodeTravelMarkers(r, m) && m_travelMarkers.size() + m.size() <= kMaxQueuedMarkers)
                 m_travelMarkers.insert(m_travelMarkers.end(), m.begin(), m.end());
+        }
+        else if (type == MsgType::ShownMarkers)
+        {
+            std::vector<uint32_t> m;
+            if (DecodeShownMarkers(r, m) && m_shownMarkers.size() + m.size() <= kMaxQueuedMarkers)
+                m_shownMarkers.insert(m_shownMarkers.end(), m.begin(), m.end());
         }
         else if (type == MsgType::Reputations)
         {
@@ -1365,6 +1479,27 @@ namespace coop
                 return;
             SetRemoteGear(m.playerId, std::move(m.items));
         }
+        else if (type == MsgType::PlayerIdle)
+        {
+            net::PlayerIdle m;
+            if (Decode(r, m) && m_remotes.count(m.playerId))
+                m_remotes[m.playerId].idle = m.idle;
+        }
+        else if (type == MsgType::PlaceRun)
+        {
+            net::PlaceRun m;
+            if (Decode(r, m) && m.runs != m_hostRunsMyPlace)
+            {
+                m_hostRunsMyPlace = m.runs;
+                LOG_INFO("Places: the host's game %s the place we're in", m.runs ? "runs" : "doesn't run");
+            }
+        }
+        else if (type == MsgType::NpcPush)
+        {
+            net::NpcPush m;
+            if (m_role == Role::Friend && Decode(r, m) && m_npcPushes.size() < 256)
+                m_npcPushes.push_back(m);
+        }
         else if (type == MsgType::PlayerHealth)
         {
             PlayerHealth m;
@@ -1375,6 +1510,7 @@ namespace coop
                 return;
             it->second.health = m.health;
             it->second.maxHealth = m.maxHealth;
+            it->second.crippled = m.crippled;
         }
         else if (type == MsgType::Travel)
         {
@@ -1420,6 +1556,73 @@ namespace coop
             net::PartyPerks m;
             if (Decode(r, m) && m.player != m_myId)
                 HeardPartyPerks(m.player, m.perks);
+        }
+        else if (type == MsgType::NpcPose)
+        {
+            net::NpcPose p;
+            if (Decode(r, p))
+            {
+                auto same = std::find_if(m_npcPoses.begin(), m_npcPoses.end(), [&](const net::NpcPose& q) { return q.ref == p.ref; });
+                if (same != m_npcPoses.end())
+                    *same = std::move(p);
+                else if (m_npcPoses.size() < 64)
+                    m_npcPoses.push_back(std::move(p));
+            }
+        }
+        else if (type == MsgType::QuestItems)
+        {
+            net::QuestItems m;
+            if (m_role == Role::Friend && Decode(r, m) && m_questItems.size() < 16)
+                m_questItems.push_back(std::move(m));
+        }
+        else if (type == MsgType::TerminalState)
+        {
+            net::TerminalState m;
+            if (m_role == Role::Friend && Decode(r, m) && m_terminals.size() < 256)
+                m_terminals.push_back(m);
+        }
+        else if (type == MsgType::WorldCommand)
+        {
+            net::WorldCommand m;
+            if (m_role == Role::Friend && Decode(r, m) && m_worldCommands.size() < 256)
+                m_worldCommands.push_back(m);
+        }
+        else if (type == MsgType::RefOwner)
+        {
+            net::RefOwner m;
+            if (m_role == Role::Friend && Decode(r, m) && m_refOwners.size() < 256)
+                m_refOwners.push_back(m);
+        }
+        else if (type == MsgType::NpcSeat)
+        {
+            net::NpcSeat m;
+            if (m_role == Role::Friend && Decode(r, m))
+            {
+                if (m.seat)
+                    m_npcSeats[m.ref] = m;
+                else
+                    m_npcSeats.erase(m.ref);
+                if (m_npcSeats.size() > 512)
+                    m_npcSeats.clear();
+            }
+        }
+        else if (type == MsgType::GlobalStates)
+        {
+            net::GlobalStates m;
+            if (m_role == Role::Friend && Decode(r, m) && m_globals.size() < 64)
+                m_globals.push_back(std::move(m));
+        }
+        else if (type == MsgType::RefVars)
+        {
+            net::RefVars m;
+            if (Decode(r, m) && m_refVars.size() < 256)
+                m_refVars.push_back(std::move(m));
+        }
+        else if (type == MsgType::ItemGrab)
+        {
+            net::ItemGrab g;
+            if (Decode(r, g) && g.player != m_myId && m_grabsByOthers.size() < 32)
+                m_grabsByOthers.push_back(g.ref);
         }
         else if (type == MsgType::PlayerModAnims)
         {
@@ -1538,6 +1741,15 @@ namespace coop
                 LOG_INFO("Split zones: the host has them %s (doors take %s)", m.on ? "on" : "off",
                     m.on ? "only their player" : "the group along");
             m_splitZones = m.on;
+        }
+        else if (type == MsgType::PlayersCollide)
+        {
+            net::PlayersCollideOn m;
+            if (!Decode(r, m))
+                return LOG_WARN("Bad players-collide switch from the host");
+            if (m.on != m_playersCollide)
+                LOG_INFO("Players collide: the host has it %s", m.on ? "on" : "off (they walk through each other)");
+            m_playersCollide = m.on;
         }
         else if (type == MsgType::Mode)
         {
@@ -1774,14 +1986,15 @@ namespace coop
         m_attacks.push_back({playerId, shots, release, reload});
     }
 
-    void Coop::SetMyHealth(float health, float maxHealth)
+    void Coop::SetMyHealth(float health, float maxHealth, uint8_t crippled)
     {
         if (!(maxHealth > 0) || maxHealth > kMaxHealth || !(health >= -kMaxHealth && health <= kMaxHealth))
             return;
-        if (std::fabs(health - m_myHealth) < 0.1f && maxHealth == m_myMaxHealth)
+        if (std::fabs(health - m_myHealth) < 0.1f && maxHealth == m_myMaxHealth && crippled == m_myCrippled)
             return;
         m_myHealth = health;
         m_myMaxHealth = maxHealth;
+        m_myCrippled = crippled;
         m_healthToSend = true;
     }
 
@@ -1791,7 +2004,7 @@ namespace coop
             return;
         m_healthToSend = false;
         m_lastHealthSent = now;
-        Bytes msg = Encode(PlayerHealth{m_myId, m_myHealth, m_myMaxHealth});
+        Bytes msg = Encode(PlayerHealth{m_myId, m_myHealth, m_myMaxHealth, m_myCrippled});
         SendToOthers(msg);
     }
 
@@ -1814,6 +2027,15 @@ namespace coop
         m_splitZones = on;
         SendToJoined(Encode(net::SplitZonesOn{on}), true);
         LOG_INFO("Split zones: %s (doors take %s)", on ? "on" : "off", on ? "only their player" : "the group along");
+    }
+
+    void Coop::SetPlayersCollide(bool on)
+    {
+        if (m_role != Role::Host || m_playersCollide == on)
+            return;
+        m_playersCollide = on;
+        SendToJoined(Encode(net::PlayersCollideOn{on}), true);
+        LOG_INFO("Players collide: %s", on ? "on" : "off (they walk through each other)");
     }
 
     void Coop::SetSessionMode(const SaveMode& mode)
@@ -2162,6 +2384,44 @@ namespace coop
         SendToJoined(Encode(m_gameOverInfo), true);
     }
 
+    void Coop::SetPlaceRun(uint8_t playerId, bool runs)
+    {
+        if (m_role != Role::Host)
+            return;
+        auto sent = m_placeRunSent.find(playerId);
+        if (sent != m_placeRunSent.end() && sent->second == runs)
+            return;
+        for (const auto& [peer, p] : m_players)
+            if (p.id == playerId && p.joined)
+            {
+                m_net->Send(peer, Encode(net::PlaceRun{runs}), true);
+                m_placeRunSent[playerId] = runs;
+                LOG_INFO("Places: our game %s the place %s is in", runs ? "runs" : "doesn't run", p.name.c_str());
+            }
+    }
+
+    void Coop::SendFriendVarWrite(const net::FriendVarWrite& m)
+    {
+        if (InGame() && m_role == Role::Friend)
+            m_net->Send(1, Encode(m), true);
+    }
+
+    void Coop::SetMyIdle(uint32_t idle)
+    {
+        if (idle == m_myIdle || !InGame())
+            return;
+        m_myIdle = idle;
+        SendToOthers(Encode(net::PlayerIdle{m_myId, idle}));
+    }
+
+    void Coop::SendNpcPush(const net::NpcPush& m)
+    {
+        if (InGame() && m_role == Role::Host)
+            SendToJoined(Encode(m), true);
+        else if (InGame() && m_role == Role::Friend)
+            m_net->Send(1, Encode(m), true);
+    }
+
     void Coop::SendMyGear()
     {
         if (!m_gearToSend || !InGame())
@@ -2228,12 +2488,14 @@ namespace coop
 
         player.id = FreePlayerId();
         player.joined = true;
+        m_placeRunSent.erase(player.id);
 
         ++m_joins;
         if (m_welcomed.size() < 16)
             m_welcomed.push_back(player.id);
         m_net->Send(peer, Encode(Welcome{player.id, m_myName, m_questMods, m_mode, m_myXp}));
         m_net->Send(peer, Encode(net::SplitZonesOn{m_splitZones}));
+        m_net->Send(peer, Encode(net::PlayersCollideOn{m_playersCollide}));
         LOG_INFO("%s joined as player %u", player.name.c_str(), player.id);
 
         m_net->Send(peer, Encode(PlayerJoined{kHostPlayerId, m_myName}));
@@ -2272,10 +2534,10 @@ namespace coop
             if (id != player.id)
                 m_net->Send(peer, Encode(PlayerGear{id, remote.gear}));
         if (m_myMaxHealth > 0)
-            m_net->Send(peer, Encode(PlayerHealth{kHostPlayerId, m_myHealth, m_myMaxHealth}));
+            m_net->Send(peer, Encode(PlayerHealth{kHostPlayerId, m_myHealth, m_myMaxHealth, m_myCrippled}));
         for (auto& [id, remote] : m_remotes)
             if (id != player.id && remote.maxHealth > 0)
-                m_net->Send(peer, Encode(PlayerHealth{id, remote.health, remote.maxHealth}));
+                m_net->Send(peer, Encode(PlayerHealth{id, remote.health, remote.maxHealth, remote.crippled}));
         if (m_hasPose)
             SendTravel(player.id, kHostPlayerId, m_myPose);
     }
@@ -2453,10 +2715,10 @@ namespace coop
             HeardModAnims(id, {});
             m_views.erase(id);
             m_hostBodies.Left(id);
-            if (m_talk.Busy() && m_talk.Talker() == id)
+            if (m_talk.IsTalking(id))
             {
                 m_talk.Left(id);
-                SendTalk(0);
+                SendTalkOf(id, 0);
             }
             SendToJoined(Encode(PlayerLeft{id}), true);
             if (m_wait.IsOpen() && m_wait.Requester() == id)
@@ -2626,8 +2888,10 @@ namespace coop
         bool moved = a.space != b.space || std::fabs(a.x - b.x) > 1 || std::fabs(a.y - b.y) > 1 ||
             std::fabs(a.z - b.z) > 1 || std::fabs(a.heading - b.heading) > 0.01f || a.flags != b.flags ||
             a.moves != b.moves || std::fabs(a.pitch - b.pitch) > 0.01f || a.runSpeed != b.runSpeed;
-        if (m_lastPoseSent != 0 && now - m_lastPoseSent < (moved ? kPoseIntervalMs : kIdlePoseIntervalMs))
+        bool settle = !moved && !m_poseSettled;
+        if (m_lastPoseSent != 0 && now - m_lastPoseSent < (moved || settle ? kPoseIntervalMs : kIdlePoseIntervalMs))
             return;
+        m_poseSettled = !moved;
 
         PlayerState state{m_myId, now, a.space, a.x, a.y, a.z, a.heading, a.flags, a.moves, a.pitch, a.runSpeed};
         SendToOthers(Encode(state), false);
@@ -2639,10 +2903,10 @@ namespace coop
     {
         if (spaces.size() != npcs.size())
             spaces.assign(npcs.size(), space);
-        if (npcs.size() > kMaxNpcs)
+        if (npcs.size() > kMaxSharedNpcs)
         {
-            npcs.resize(kMaxNpcs);
-            spaces.resize(kMaxNpcs);
+            npcs.resize(kMaxSharedNpcs);
+            spaces.resize(kMaxSharedNpcs);
         }
         m_npcSpace = space;
         m_myNpcs = std::move(npcs);
@@ -2682,19 +2946,24 @@ namespace coop
                     std::fabs(n.heading - b.heading) > 0.01f || n.flags != b.flags || n.moves != b.moves ||
                     n.health != b.health || n.maxHealth != b.maxHealth || n.idle != b.idle || n.weapon != b.weapon ||
                     n.base != b.base || n.rolled != b.rolled;
-                if (!moved && now - it->second.at < kIdlePoseIntervalMs)
+                if (!moved && it->second.settled && now - it->second.at < kIdlePoseIntervalMs)
                     continue;
+                m_sentNpcs[n.ref] = SentNpc{n, now, space, !moved};
             }
-            m_sentNpcs[n.ref] = SentNpc{n, now, space};
+            else
+                m_sentNpcs[n.ref] = SentNpc{n, now, space};
             NpcStates& msg = msgs[space];
             msg.timeMs = now;
             msg.space = space;
             msg.npcs.push_back(n);
         }
         for (const auto& [space, msg] : msgs)
+        for (size_t at = 0; at < msg.npcs.size(); at += kMaxNpcs)
         {
-            Bytes data = Encode(msg);
-            m_npcUpdatesSent += static_cast<uint32_t>(msg.npcs.size());
+            NpcStates part{msg.timeMs, msg.space, {}};
+            part.npcs.assign(msg.npcs.begin() + at, msg.npcs.begin() + (std::min)(msg.npcs.size(), at + kMaxNpcs));
+            Bytes data = Encode(part);
+            m_npcUpdatesSent += static_cast<uint32_t>(part.npcs.size());
             m_npcBytesSent += static_cast<uint32_t>(data.size());
             SendToJoined(data, false);
         }
@@ -2844,7 +3113,7 @@ namespace coop
                 it = m_npcs.emplace(n.ref, RemoteNpc{}).first;
             }
             RemoteNpc& npc = it->second;
-            uint8_t poseFlags = n.flags & kKnownPlayerStateFlags;
+            uint8_t poseFlags = n.flags & Pose::kKnownFlags;
             npc.motion.Add(m.timeMs, Pose{m.space, n.x, n.y, n.z, n.heading, poseFlags, n.moves}, now);
             npc.heardAt = now;
             if (static_cast<int32_t>(m.timeMs - npc.stateTime) >= 0 || npc.maxHealth == 0)
@@ -2852,8 +3121,10 @@ namespace coop
                 npc.stateTime = m.timeMs;
                 npc.dead = (n.flags & kNpcDead) != 0;
                 npc.limbs = n.limbs;
+                npc.exploded = n.exploded;
                 npc.pile = n.pile;
                 npc.down = (n.flags & kNpcDown) != 0;
+                npc.knocked = (n.flags & kNpcKnocked) != 0;
                 npc.sitting = (n.flags & kNpcSitting) != 0;
                 npc.health = n.health;
                 npc.maxHealth = n.maxHealth;
@@ -2968,6 +3239,94 @@ namespace coop
             view.sentSeen = view.seen;
             view.sentItems = items;
         }
+    }
+
+    void Coop::SendNpcPose(const net::NpcPose& pose, bool last)
+    {
+        if (!InGame())
+            return;
+        if (m_role == Role::Host)
+            SendToJoined(Encode(pose), last);
+        else
+            m_net->Send(1, Encode(pose), last);
+    }
+
+    void Coop::SendNpcLimbs(const net::NpcLimbs& l) const
+    {
+        if (!InGame())
+            return;
+        if (m_role == Role::Friend)
+            m_net->Send(1, Encode(l), true);
+    }
+
+    void Coop::SendQuestItems(const net::QuestItems& m)
+    {
+        if (!InGame())
+            return;
+        if (m_role == Role::Host)
+            SendToJoined(Encode(m), true);
+        else if (m_role == Role::Friend)
+            m_net->Send(1, Encode(m), true);
+    }
+
+    void Coop::SendTerminal(const net::TerminalState& m)
+    {
+        if (!InGame())
+            return;
+        if (m_role == Role::Host)
+            SendToJoined(Encode(m), true);
+        else if (m_role == Role::Friend)
+            m_net->Send(1, Encode(m), true);
+    }
+
+    void Coop::SendWorldCommand(const net::WorldCommand& m)
+    {
+        if (InGame() && m_role == Role::Host)
+            SendToJoined(Encode(m), true);
+        else if (InGame() && m_role == Role::Friend && net::FriendMaySend(m.kind))
+            m_net->Send(1, Encode(m), true);
+    }
+
+    void Coop::SendRefOwner(uint32_t ref, uint32_t owner)
+    {
+        if (InGame() && m_role == Role::Host)
+            SendToJoined(Encode(net::RefOwner{ref, owner}), true);
+    }
+
+    void Coop::SendNpcSeat(const net::NpcSeat& m)
+    {
+        if (InGame() && m_role == Role::Host)
+            SendToJoined(Encode(m), true);
+    }
+
+    void Coop::SendGlobals(const std::vector<std::pair<uint32_t, float>>& values)
+    {
+        if (!InGame() || m_role != Role::Host)
+            return;
+        for (size_t at = 0; at < values.size(); at += net::kMaxGlobalsPerMessage)
+        {
+            net::GlobalStates part;
+            part.values.assign(values.begin() + at,
+                values.begin() + (std::min)(values.size(), at + net::kMaxGlobalsPerMessage));
+            SendToJoined(Encode(part), true);
+        }
+    }
+
+    void Coop::SendRefVars(const net::RefVars& m)
+    {
+        if (InGame() && m_role == Role::Host)
+            SendToJoined(Encode(m), true);
+    }
+
+    void Coop::SendItemGrab(uint32_t hostRef)
+    {
+        if (!InGame() || !hostRef)
+            return;
+        net::ItemGrab g{m_myId, hostRef};
+        if (m_role == Role::Host)
+            SendToJoined(Encode(g), true);
+        else
+            m_net->Send(1, Encode(g), true);
     }
 
     void Coop::ContainerChangeDone(uint8_t playerId, uint32_t ref, uint32_t seq, const ItemCount& refund)
@@ -3180,13 +3539,17 @@ namespace coop
         if (m_role != Role::Host)
             return;
         QuestStates msg;
+        constexpr size_t kMaxVarsPerMessage = 2000;
+        size_t vars = 0;
         for (const QuestState& q : quests)
         {
             msg.quests.push_back(q);
-            if (msg.quests.size() == kMaxQuestsPerMessage)
+            vars += q.vars.size();
+            if (msg.quests.size() == kMaxQuestsPerMessage || vars > kMaxVarsPerMessage)
             {
                 SendToJoined(Encode(msg), true);
                 msg.quests.clear();
+                vars = 0;
             }
         }
         if (!msg.quests.empty())
@@ -3195,13 +3558,16 @@ namespace coop
 
     void Coop::SendRefEnables(const std::vector<RefEnable>& changes)
     {
-        if (m_role != Role::Host)
+        if (!InGame())
             return;
         for (size_t i = 0; i < changes.size(); i += kMaxEnablesPerMessage)
         {
             std::vector<RefEnable> part(changes.begin() + i,
                 changes.begin() + (i + kMaxEnablesPerMessage < changes.size() ? i + kMaxEnablesPerMessage : changes.size()));
-            SendToJoined(Encode(part), true);
+            if (m_role == Role::Host)
+                SendToJoined(Encode(part), true);
+            else
+                m_net->Send(1, Encode(part), true);
         }
     }
 
@@ -3338,6 +3704,18 @@ namespace coop
         }
     }
 
+    void Coop::ShareShownMarkers(const std::vector<uint32_t>& refs)
+    {
+        if (!InGame())
+            return;
+        for (size_t i = 0; i < refs.size(); i += kMaxMarkersPerMessage)
+        {
+            std::vector<uint32_t> part(refs.begin() + i,
+                refs.begin() + (i + kMaxMarkersPerMessage < refs.size() ? i + kMaxMarkersPerMessage : refs.size()));
+            SendToOthers(EncodeShownMarkers(part));
+        }
+    }
+
     void Coop::ShareReputationGains(const std::vector<ReputationGain>& gains)
     {
         if (m_role != Role::Friend || !InGame())
@@ -3371,12 +3749,9 @@ namespace coop
         }
         if (m_role != Role::Host)
             return;
-        bool wasBusy = m_talk.Busy();
-        uint8_t wasTalker = m_talk.Talker();
         if (!m_talk.Report(m_myId, talking, npc))
             return;
-        if (m_talk.Busy() != wasBusy || m_talk.Talker() != wasTalker || talking)
-            SendTalk(0);
+        SendTalkOf(m_myId, 0);
     }
 
     void Coop::ShareSave(const std::string& file, bool load)
@@ -3558,7 +3933,16 @@ namespace coop
 
     void Coop::SendTalk(PeerId to)
     {
-        TalkState m{m_talk.Talker(), m_talk.Busy(), m_talk.Npc()};
+        for (auto& [player, npc] : m_talk.All())
+            SendTalkOf(player, to);
+        auto it = m_players.find(to);
+        if (to && it != m_players.end() && !m_talk.IsTalking(it->second.id))
+            SendTalkOf(it->second.id, to);
+    }
+
+    void Coop::SendTalkOf(uint8_t player, PeerId to)
+    {
+        TalkState m{player, m_talk.IsTalking(player), m_talk.NpcOf(player)};
         if (to)
             m_net->Send(to, Encode(m), true);
         else

@@ -5,6 +5,7 @@
 #include "coop/clock.h"
 #include "game/far_interior.h"
 #include "game/game.h"
+#include "game/quest_items.h"
 #include "game/npcs.h"
 #include "log.h"
 
@@ -69,8 +70,37 @@ namespace game
             HostApply(coop);
         else
         {
+            for (const auto& [ours, item, count] : TakeBodyTakes())
+                if (m_bodyTakes.size() < 64)
+                    m_bodyTakes.push_back({ours, item, count, now});
+            for (auto it = m_bodyTakes.begin(); it != m_bodyTakes.end();)
+            {
+                uint32_t hostRef = npcs.HostRefOf(it->ours);
+                auto npc = hostRef ? coop.Npcs().find(hostRef) : coop.Npcs().end();
+                if (npc != coop.Npcs().end() && npc->second.dead)
+                {
+                    coop.ReportTake(hostRef, it->item, it->count);
+                    LOG_INFO("Containers: %d of quest item %08X a script took out of %08X here: taken out of the host's "
+                        "too", it->count, it->item, hostRef);
+                    it = m_bodyTakes.erase(it);
+                }
+                else if (now - it->since > 60000)
+                {
+                    LOG_INFO("Containers: quest item %08X taken out of %08X here: the host's didn't die within 60 s; "
+                        "not sent", it->item, it->ours);
+                    it = m_bodyTakes.erase(it);
+                }
+                else
+                    ++it;
+            }
             for (const net::ItemCount& r : coop.TakeItemRefunds())
             {
+                if (r.count < 0 && IsSharedQuestItem(r.item))
+                {
+                    LOG_DEBUG("Containers: %08X, a quest item, not taken back out of our inventory (quest items are "
+                        "everyone's)", r.item);
+                    continue;
+                }
                 ++m_refunds;
                 if (InventoryBusy(Player()))
                     CloseScreenForChange(nullptr);
@@ -217,6 +247,8 @@ namespace game
                     ChangeItemNow(ref, taken);
                 }
                 refund.count = -(-want.count - take);
+                if (c.change.seq == 0)
+                    refund.count = 0;
             }
             else if (ok)
                 ChangeItemNow(ref, want);
@@ -352,6 +384,9 @@ namespace game
                 coop.WatchedSettled(hostRef, local);
             if (fixes.empty())
                 continue;
+            if (auto npc = coop.Npcs().find(hostRef); !box && npc != coop.Npcs().end())
+                EquipWeaponOnBody(body, npc->second.weapon);
+            RefreshLootPreview(body);
             ++given;
             ++m_bodiesGiven;
             LOG_DEBUG("Containers: %s %08X (the host's %08X) given what the host's holds (%zu kinds of items "

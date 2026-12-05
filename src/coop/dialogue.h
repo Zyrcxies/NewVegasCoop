@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <map>
+
 #include <cstdint>
 
 namespace coop
@@ -16,27 +18,40 @@ namespace coop
                 Left(player);
                 return true;
             }
-            if (m_busy && m_talker != player)
+            if (!MayTalk(player, npc))
                 return false;
-            m_busy = true;
-            m_talker = player;
-            m_npc = npc;
+            m_talking[player] = npc;
             return true;
         }
-        void Left(uint8_t player)
+        void Set(uint8_t player, bool talking, uint32_t npc)
         {
-            if (m_busy && m_talker == player)
-                m_busy = false, m_npc = 0;
+            if (talking)
+                m_talking[player] = npc;
+            else
+                m_talking.erase(player);
         }
-        void Clear() { m_busy = false, m_npc = 0; }
-        bool Busy() const { return m_busy; }
-        uint8_t Talker() const { return m_talker; }
-        uint32_t Npc() const { return m_busy ? m_npc : 0; }
-        bool MayTalk(uint8_t player) const { return !m_busy || m_talker == player; }
+        void Left(uint8_t player) { m_talking.erase(player); }
+        void Clear() { m_talking.clear(); }
+        bool Busy() const { return !m_talking.empty(); }
+        bool IsTalking(uint8_t player) const { return m_talking.count(player) != 0; }
+        uint32_t NpcOf(uint8_t player) const
+        {
+            auto it = m_talking.find(player);
+            return it == m_talking.end() ? 0 : it->second;
+        }
+        int TalkerOf(uint32_t npc, uint8_t besides) const
+        {
+            if (!npc)
+                return -1;
+            for (auto& [player, with] : m_talking)
+                if (player != besides && with == npc)
+                    return player;
+            return -1;
+        }
+        bool MayTalk(uint8_t player, uint32_t npc) const { return TalkerOf(npc, player) < 0; }
+        const std::map<uint8_t, uint32_t>& All() const { return m_talking; }
 
     private:
-        bool m_busy = false;
-        uint8_t m_talker = 0;
-        uint32_t m_npc = 0;
+        std::map<uint8_t, uint32_t> m_talking;
     };
 }

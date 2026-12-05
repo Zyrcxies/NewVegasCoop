@@ -28,6 +28,9 @@ namespace game
             s.done = q.done;
             for (auto& [id, status] : q.objectives)
                 s.objectives.push_back({id, static_cast<uint8_t>(status & 3)});
+            s.vars = q.vars;
+            if (s.vars.size() > net::kMaxQuestVars)
+                s.vars.resize(net::kMaxQuestVars);
             return s;
         }
 
@@ -65,6 +68,20 @@ namespace game
                 m_switched[c.ref] = c.enabled;
                 send.push_back({c.ref, c.enabled});
             }
+            for (const net::RefEnable& e : coop.TakeFriendEnables())
+            {
+                TESObjectREFR* ref = ours(e.ref) ? LookupRef(e.ref) : nullptr;
+                if (!ref)
+                    continue;
+                if (IsEnabled(ref) != e.enabled)
+                {
+                    SetEnabled(ref, e.enabled);
+                    ++m_enablesSet;
+                    LOG_DEBUG("Quests: %08X switched %s (as in a friend's game)", e.ref, e.enabled ? "on" : "off");
+                }
+                m_switched[e.ref] = e.enabled;
+                send.push_back({e.ref, e.enabled});
+            }
             if (coop::IsDue(now, m_nextSwitchedResend))
             {
                 m_nextSwitchedResend = now + kSwitchedResendMs;
@@ -78,6 +95,17 @@ namespace game
             }
             return;
         }
+        std::vector<net::RefEnable> mine;
+        for (const EnableChange& c : changes)
+        {
+            if (ours(c.ref))
+                mine.push_back({c.ref, c.enabled});
+        }
+        if (!mine.empty())
+        {
+            coop.SendRefEnables(mine);
+            LOG_DEBUG("Quests: our game switched %zu things by script: told the host", mine.size());
+        }
         for (const net::RefEnable& e : coop.TakeRefEnables())
         {
             TESObjectREFR* ref = ours(e.ref) ? LookupRef(e.ref) : nullptr;
@@ -87,7 +115,60 @@ namespace game
             ++m_enablesSet;
             LOG_DEBUG("Quests: %08X switched %s (as on the host)", e.ref, e.enabled ? "on" : "off");
         }
-        TakeEnables();
+    }
+
+    void Quests::Globals(coop::Coop& coop, uint32_t now, bool host)
+    {
+        if (m_loadOrder.empty())
+            m_loadOrder = LoadOrder();
+        if (!host)
+        {
+            std::vector<net::GlobalStates> got = coop.TakeGlobals();
+            if (got.empty())
+                return;
+            std::map<uint32_t, bool> shared;
+            ForEachGlobal([&](uint32_t id, const char* name, bool constant, float) {
+                shared[id] = coop::IsSharedGlobal(id, name, constant, m_loadOrder);
+            });
+            for (const net::GlobalStates& m : got)
+                for (const auto& [id, value] : m.values)
+                {
+                    float mine = 0;
+                    auto it = shared.find(id);
+                    if (it == shared.end() || !it->second || !GlobalNumber(id, mine) || mine == value ||
+                        !SetGlobalNumber(id, value))
+                        continue;
+                    ++m_globalsSet;
+                    LOG_DEBUG("Quests: global %08X set to the host's (%g -> %g)", id, mine, value);
+                }
+            return;
+        }
+        if (!coop::IsDue(now, m_nextGlobals))
+            return;
+        m_nextGlobals = now + 1000;
+        bool everything = coop.Joins() != m_globalJoins;
+        m_globalJoins = coop.Joins();
+        std::vector<std::pair<uint32_t, float>> send;
+        size_t index = 0;
+        constexpr size_t kResendPerLook = 25;
+        ForEachGlobal([&](uint32_t id, const char* name, bool constant, float value) {
+            if (!coop::IsSharedGlobal(id, name, constant, m_loadOrder))
+                return;
+            size_t i = index++;
+            auto it = m_globalsSent.find(id);
+            bool changed = it == m_globalsSent.end() || it->second != value;
+            bool again = i >= m_globalResendAt && i < m_globalResendAt + kResendPerLook;
+            if (!(changed || everything || again))
+                return;
+            m_globalsSent[id] = value;
+            send.push_back({id, value});
+        });
+        m_globalResendAt = m_globalResendAt + kResendPerLook >= index ? 0 : m_globalResendAt + kResendPerLook;
+        if (!send.empty())
+        {
+            coop.SendGlobals(send);
+            m_globalsOut += static_cast<uint32_t>(send.size());
+        }
     }
 
     void Quests::Update(coop::Coop& coop, uint32_t now)
@@ -105,16 +186,18 @@ namespace game
         else
             Friend(coop, now);
         Enables(coop, now, host);
+        Globals(coop, now, host);
 
         if (coop::IsDue(now, m_nextLog))
         {
             if (m_nextLog && (m_looks || m_set))
                 LOG_INFO("Quests: %u looks, %.3f ms on average; %u quest updates sent, %u set here; %u things "
-                    "switched on or off sent, %u set here", m_looks, m_looks ? m_lookMs / m_looks : 0.0, m_sent, m_set,
-                    m_enablesSent, m_enablesSet);
+                    "switched on or off sent, %u set here; %u story globals sent, %u set here", m_looks,
+                    m_looks ? m_lookMs / m_looks : 0.0, m_sent, m_set, m_enablesSent, m_enablesSet, m_globalsOut,
+                    m_globalsSet);
             m_nextLog = now + 60000;
             m_lookMs = 0;
-            m_looks = m_sent = m_set = m_enablesSent = m_enablesSet = 0;
+            m_looks = m_sent = m_set = m_enablesSent = m_enablesSet = m_globalsOut = m_globalsSet = 0;
         }
     }
 
@@ -201,6 +284,7 @@ namespace game
             q.done = host.done;
             for (const net::QuestObjective& o : host.objectives)
                 q.objectives.push_back({o.id, o.status});
+            q.vars = host.vars;
             WriteQuest(q);
             ++m_set;
             QuestInfo after;

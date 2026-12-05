@@ -54,6 +54,7 @@ namespace game
         Script* g_noTalk = nullptr;
         Script* g_fire = nullptr;
         std::array<Script*, coop::kAttackVersions> g_attackAnim{};
+        std::array<Script*, coop::kAttackVersions> g_attackAnimAimed{};
         std::array<Script*, coop::kAttackVersions> g_throwAnim{};
         std::array<Script*, coop::kAttackVersions> g_mineAnim{};
         Script* g_placeAt = nullptr;
@@ -137,6 +138,8 @@ namespace game
         Script* g_effectTrait = nullptr;
         Script* g_loadedOfType = nullptr;
         Script* g_showMap = nullptr;
+        Script* g_showMapOnly = nullptr;
+        Script* g_sleepState = nullptr;
         Script* g_questObject = nullptr;
         Script* g_itemCount = nullptr;
         Script* g_sitNearest = nullptr;
@@ -163,6 +166,7 @@ namespace game
         Script* g_disableControl = nullptr;
         Script* g_loadingScreen = nullptr;
         Script* g_aiState = nullptr;
+        Script* g_knockOver = nullptr;
         Script* g_print = nullptr;
         Script* g_openState = nullptr;
         Script* g_setOpen = nullptr;
@@ -178,6 +182,7 @@ namespace game
         Script* g_enable = nullptr;
         Script* g_inDialogue = nullptr;
         Script* g_closeMenu = nullptr;
+        Script* g_barter = nullptr;
         Script* g_greet = nullptr;
         Script* g_xp = nullptr;
         Script* g_karma = nullptr;
@@ -186,8 +191,12 @@ namespace game
         std::vector<EnableChange> g_enables;
         constexpr size_t kMaxPendingEnables = 1024;
 
+        bool g_ownEnable = false;
+
         void RecordEnable(void* parameters, bool enabled)
         {
+            if (g_ownEnable)
+                return;
             auto** args = static_cast<void**>(parameters);
             auto* ref = args ? static_cast<TESObjectREFR*>(args[0]) : nullptr;
             if (ref && (ref->refID >> 24) != 0xFF && g_enables.size() < kMaxPendingEnables)
@@ -232,6 +241,39 @@ namespace game
         Script* g_pcAddPackage = nullptr;
         Script* g_pcRemovePackage = nullptr;
         Script* g_teammates = nullptr;
+        Script* g_auxRole = nullptr;
+        Script* g_setPersistent = nullptr;
+        Script* g_repairMenu = nullptr;
+        Script* g_jamLootRefresh = nullptr;
+        Script* g_healLimbs = nullptr;
+        Script* g_reset3D = nullptr;
+        Script* g_useFurniture = nullptr;
+        Script* g_ownToPlayer = nullptr;
+        Script* g_ownToForm = nullptr;
+        Script* g_setEnemy = nullptr;
+        Script* g_startX = nullptr;
+        Script* g_startY = nullptr;
+        Script* g_startZ = nullptr;
+        Script* g_setAlly = nullptr;
+        Script* g_addToList = nullptr;
+        Script* g_startConversation = nullptr;
+        Script* g_startConversationTopic = nullptr;
+        Script* g_sceneSay = nullptr;
+        Script* g_sceneSayTo = nullptr;
+        Script* g_sceneAddPackage = nullptr;
+        Script* g_sceneEvaluate = nullptr;
+        Script* g_sceneCombat = nullptr;
+        Script* g_getAggression = nullptr;
+        Script* g_assault = nullptr;
+        Script* g_setAggression = nullptr;
+        Script* g_scenePlace = nullptr;
+        Script* g_sceneRestrained = nullptr;
+        Script* g_sceneUnconscious = nullptr;
+        Script* g_sceneResurrect = nullptr;
+        Script* g_followerSlotsGet = nullptr;
+        Script* g_followerSlotsSet = nullptr;
+        Script* g_auxPlayersClear = nullptr;
+        Script* g_auxPlayersAdd = nullptr;
         Script* g_isWaiting = nullptr;
         Script* g_setWaiting = nullptr;
         Script* g_followPackage = nullptr;
@@ -379,6 +421,7 @@ namespace game
             "  PlaceAtCell rForm 1 rWhere fX fY fZ\n"
             "End\n");
         g_attackAnim = CompileVersions("attack animation", "AttackRight");
+        g_attackAnimAimed = CompileVersions("aimed attack animation", "AttackRightIS");
         g_rounds = Compile("rounds",
             "int iRounds\n"
             "Begin Function {}\n"
@@ -620,6 +663,7 @@ namespace game
             "  if IsInCombat\n"
             "    StopCombat\n"
             "  endif\n"
+            "  StopCombatAlarmOnActor\n"
             "End\n");
         g_kill = Compile("kill",
             "int iLimb\n"
@@ -982,6 +1026,15 @@ namespace game
             "ref rMarker\n"
             "Begin Function {rMarker}\n"
             "  ShowMap rMarker 1\n"
+            "End\n");
+        g_showMapOnly = Compile("show map, no travel",
+            "ref rMarker\n"
+            "Begin Function {rMarker}\n"
+            "  ShowMap rMarker 0\n"
+            "End\n");
+        g_sleepState = Compile("sleep state",
+            "Begin Function {}\n"
+            "  SetFunctionValue GetSleeping\n"
             "End\n");
         g_questObject = Compile("quest object",
             "ref rItem\n"
@@ -1367,20 +1420,23 @@ namespace game
             "End\n");
         g_forceTarget = Compile("force target",
             "ref rTarget\n"
+            "int iLock\n"
             "ref rNow\n"
-            "Begin Function {rTarget}\n"
+            "Begin Function {rTarget iLock}\n"
             "  if rTarget\n"
             "    if GetDead\n"
             "      return\n"
             "    endif\n"
             "    set rNow to GetCombatTarget\n"
-            "    if rNow != rTarget\n"
+            "    if rNow != rTarget && (iLock == 0 || IsInCombat == 0)\n"
             "      if IsInCombat\n"
             "        StopCombat\n"
             "      endif\n"
             "      StartCombat rTarget\n"
+            "      if iLock\n"
+            "        SetCombatDisabled 1 rTarget\n"
+            "      endif\n"
             "    endif\n"
-            "    SetCombatDisabled 1 rTarget\n"
             "  else\n"
             "    SetCombatDisabled 0\n"
             "  endif\n"
@@ -1452,7 +1508,7 @@ namespace game
             "End\n");
         g_resurrect = Compile("resurrect",
             "Begin Function {}\n"
-            "  ResurrectActor 1\n"
+            "  ResurrectActor 0\n"
             "End\n");
 
         g_print = Compile("console print",
@@ -1724,6 +1780,219 @@ namespace game
             "Begin Function {}\n"
             "  SetFunctionValue GetPlayerTeammate\n"
             "End\n");
+        g_auxRole = Compile("co-op role for mods",
+            "float fRole\n"
+            "Begin Function {fRole}\n"
+            "  AuxVarSetFlt \"_NVCoopRole\" fRole\n"
+            "End\n");
+        g_followerSlotsGet = Compile("follower slots (read)",
+            "int iBoth\n"
+            "Begin Function {}\n"
+            "  set iBoth to VNPCFollowers.bHumanoidInParty * 2 + VNPCFollowers.bCritterInParty\n"
+            "  SetFunctionValue iBoth\n"
+            "End\n");
+        g_followerSlotsSet = Compile("follower slots (write)",
+            "float fHumanoid\n"
+            "float fCreature\n"
+            "Begin Function {fHumanoid fCreature}\n"
+            "  set VNPCFollowers.bHumanoidInParty to fHumanoid\n"
+            "  set VNPCFollowers.bCritterInParty to fCreature\n"
+            "End\n");
+        {
+            std::vector<std::string> mods = LoadedMods();
+            for (const std::string& m : mods)
+                if (_stricmp(m.c_str(), "JustAssortedMods.esp") == 0)
+                    g_jamLootRefresh = Compile("JAM loot menu refresh",
+                        "Begin Function {}\n"
+                        "  set JLM.iInventory to 1\n"
+                        "  set JLM.iRefresh to 1\n"
+                        "End\n");
+        }
+        g_ownToPlayer = Compile("own: player",
+            "Begin Function {}\n"
+            "  SetOwnership\n"
+            "End\n");
+        g_startX = Compile("starting pos X",
+            "float fAt\n"
+            "Begin Function {}\n"
+            "  set fAt to GetStartingPos X\n"
+            "  SetFunctionValue fAt\n"
+            "End\n");
+        g_startY = Compile("starting pos Y",
+            "float fAt\n"
+            "Begin Function {}\n"
+            "  set fAt to GetStartingPos Y\n"
+            "  SetFunctionValue fAt\n"
+            "End\n");
+        g_startZ = Compile("starting pos Z",
+            "float fAt\n"
+            "Begin Function {}\n"
+            "  set fAt to GetStartingPos Z\n"
+            "  SetFunctionValue fAt\n"
+            "End\n");
+        g_setEnemy = Compile("world: set enemy",
+            "ref rA\n"
+            "ref rB\n"
+            "int iA\n"
+            "int iB\n"
+            "Begin Function {rA rB iA iB}\n"
+            "  SetEnemy rA rB iA iB\n"
+            "End\n");
+        g_setAlly = Compile("world: set ally",
+            "ref rA\n"
+            "ref rB\n"
+            "int iA\n"
+            "int iB\n"
+            "Begin Function {rA rB iA iB}\n"
+            "  SetAlly rA rB iA iB\n"
+            "End\n");
+        g_startConversation = Compile("world: start conversation",
+            "ref rTarget\n"
+            "Begin Function {rTarget}\n"
+            "  StartConversation rTarget\n"
+            "End\n");
+        g_startConversationTopic = Compile("world: start conversation on a topic",
+            "ref rTarget\n"
+            "ref rTopic\n"
+            "Begin Function {rTarget rTopic}\n"
+            "  StartConversation rTarget rTopic\n"
+            "End\n");
+        g_sceneSay = Compile("world: say",
+            "ref rTopic\n"
+            "int iSubtitles\n"
+            "Begin Function {rTopic iSubtitles}\n"
+            "  Say rTopic iSubtitles\n"
+            "End\n");
+        g_sceneSayTo = Compile("world: say to",
+            "ref rTarget\n"
+            "ref rTopic\n"
+            "int iSubtitles\n"
+            "Begin Function {rTarget rTopic iSubtitles}\n"
+            "  SayTo rTarget rTopic iSubtitles\n"
+            "End\n");
+        g_sceneAddPackage = Compile("world: add script package",
+            "ref rPackage\n"
+            "Begin Function {rPackage}\n"
+            "  AddScriptPackage rPackage\n"
+            "End\n");
+        g_scenePlace = Compile("world: place at me",
+            "ref rBase\n"
+            "int iCount\n"
+            "Begin Function {rBase iCount}\n"
+            "  PlaceAtMe rBase iCount\n"
+            "End\n");
+        g_sceneRestrained = Compile("world: set restrained",
+            "int iOn\n"
+            "Begin Function {iOn}\n"
+            "  SetRestrained iOn\n"
+            "End\n");
+        g_sceneUnconscious = Compile("world: set unconscious",
+            "int iOn\n"
+            "Begin Function {iOn}\n"
+            "  SetUnconscious iOn\n"
+            "End\n");
+        g_sceneResurrect = Compile("world: resurrect",
+            "int iAnimate\n"
+            "Begin Function {iAnimate}\n"
+            "  Resurrect iAnimate\n"
+            "End\n");
+        g_assault = Compile("assault alarm",
+            "Begin Function {}\n"
+            "  SendAssaultAlarm\n"
+            "End\n");
+        g_getAggression = Compile("get aggression",
+            "float fA\n"
+            "Begin Function {}\n"
+            "  set fA to GetAV Aggression\n"
+            "  SetFunctionValue fA\n"
+            "End\n");
+        g_setAggression = Compile("set aggression",
+            "float fA\n"
+            "Begin Function {fA}\n"
+            "  SetAV Aggression fA\n"
+            "End\n");
+        g_sceneCombat = Compile("world: start combat",
+            "ref rTarget\n"
+            "Begin Function {rTarget}\n"
+            "  StartCombat rTarget\n"
+            "End\n");
+        g_sceneEvaluate = Compile("world: evaluate package",
+            "Begin Function {}\n"
+            "  EvaluatePackage\n"
+            "End\n");
+        g_addToList = Compile("world: add to form list",
+            "ref rList\n"
+            "ref rForm\n"
+            "Begin Function {rList rForm}\n"
+            "  if ListGetFormIndex rList rForm < 0\n"
+            "    AddFormToFormList rList rForm\n"
+            "  endif\n"
+            "End\n");
+        g_ownToForm = Compile("own: form",
+            "ref rOwner\n"
+            "Begin Function {rOwner}\n"
+            "  SetOwnership rOwner\n"
+            "End\n");
+        g_useFurniture = Compile("use furniture",
+            "ref rWho\n"
+            "Begin Function {rWho}\n"
+            "  Activate rWho 1\n"
+            "End\n");
+        g_reset3D = Compile("reset 3D",
+            "Begin Function {}\n"
+            "  Reset3DState\n"
+            "End\n");
+        g_healLimbs = Compile("heal limbs",
+            "int iFixed\n"
+            "Begin Function {}\n"
+            "  if GetAV PerceptionCondition < 100\n"
+            "    RestoreAV PerceptionCondition 100\n"
+            "    set iFixed to 1\n"
+            "  endif\n"
+            "  if GetAV EnduranceCondition < 100\n"
+            "    RestoreAV EnduranceCondition 100\n"
+            "    set iFixed to 1\n"
+            "  endif\n"
+            "  if GetAV LeftAttackCondition < 100\n"
+            "    RestoreAV LeftAttackCondition 100\n"
+            "    set iFixed to 1\n"
+            "  endif\n"
+            "  if GetAV RightAttackCondition < 100\n"
+            "    RestoreAV RightAttackCondition 100\n"
+            "    set iFixed to 1\n"
+            "  endif\n"
+            "  if GetAV LeftMobilityCondition < 100\n"
+            "    RestoreAV LeftMobilityCondition 100\n"
+            "    set iFixed to 1\n"
+            "  endif\n"
+            "  if GetAV RightMobilityCondition < 100\n"
+            "    RestoreAV RightMobilityCondition 100\n"
+            "    set iFixed to 1\n"
+            "  endif\n"
+            "  if GetAV BrainCondition < 100\n"
+            "    RestoreAV BrainCondition 100\n"
+            "    set iFixed to 1\n"
+            "  endif\n"
+            "  SetFunctionValue iFixed\n"
+            "End\n");
+        g_repairMenu = Compile("repair menu",
+            "Begin Function {}\n"
+            "  ShowRepairMenu\n"
+            "End\n");
+        g_setPersistent = Compile("set persistent",
+            "int iOn\n"
+            "Begin Function {iOn}\n"
+            "  SetPersistent iOn\n"
+            "End\n");
+        g_auxPlayersClear = Compile("co-op players for mods (clear)",
+            "Begin Function {}\n"
+            "  AuxVarErase \"_NVCoopPlayers\"\n"
+            "End\n");
+        g_auxPlayersAdd = Compile("co-op players for mods (add)",
+            "ref rWho\n"
+            "Begin Function {rWho}\n"
+            "  AuxVarSetRef \"_NVCoopPlayers\" rWho -1\n"
+            "End\n");
         g_teammates = Compile("teammates",
             "array_var aTeam\n"
             "Begin Function {}\n"
@@ -1985,6 +2254,11 @@ namespace game
             "  set rItem to GetPlayerGrabbedRef\n"
             "  SetFunctionValue rItem\n"
             "End\n");
+        g_knockOver = Compile("knock over",
+            "ref rWho\n"
+            "Begin Function {rWho}\n"
+            "  PushActorAway rWho 1\n"
+            "End\n");
         g_disable = Compile("disable",
             "Begin Function {}\n"
             "  Disable\n"
@@ -2022,6 +2296,10 @@ namespace game
         g_closeMenu = Compile("close menu",
             "Begin Function {}\n"
             "  CloseActiveMenu\n"
+            "End\n");
+        g_barter = Compile("barter",
+            "Begin Function {}\n"
+            "  ShowBarterMenu\n"
             "End\n");
         g_greet = Compile("greet",
             "Begin Function {}\n"

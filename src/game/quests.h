@@ -29,6 +29,11 @@ namespace game
         size_t m_resendAt = 0;
         uint32_t m_nextLook = 0;
         void Enables(coop::Coop& coop, uint32_t now, bool host);
+        void Globals(coop::Coop& coop, uint32_t now, bool host);
+        std::map<uint32_t, float> m_globalsSent;
+        uint32_t m_globalJoins = 0, m_nextGlobals = 0;
+        size_t m_globalResendAt = 0;
+        uint32_t m_globalsOut = 0, m_globalsSet = 0;
         std::map<uint32_t, bool> m_switched;
         uint32_t m_nextSwitchedResend = 0;
         uint32_t m_enablesSent = 0, m_enablesSet = 0;

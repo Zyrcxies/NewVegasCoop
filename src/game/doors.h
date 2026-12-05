@@ -17,6 +17,11 @@ namespace game
 
     private:
         std::vector<uint32_t> m_refs;
+        void UpdateTerminals(coop::Coop& coop, uint32_t now, bool host);
+        std::vector<uint32_t> m_terminals;
+        std::map<uint32_t, net::TerminalState> m_terminalKnown;
+        std::map<uint32_t, uint32_t> m_terminalOwnUntil;
+        uint32_t m_nextTerminalResend = 0, m_terminalChanges = 0;
         const void* m_cell = nullptr;
         uint32_t m_farSeen = 0;
         uint32_t m_nextList = 0, m_nextLook = 0;

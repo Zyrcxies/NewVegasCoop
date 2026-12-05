@@ -276,4 +276,21 @@ namespace game
         }
         m_last = s;
     }
+
+    uint32_t PlayingIdle(TESObjectREFR* ref)
+    {
+        // the special idle playing now (GetPlayedIdle keeps the last one after it ends)
+        auto read = [ref](const void* anim) -> uint32_t {
+            const void* idle = anim ? Field<const void*>(anim, process::kAnimIdle) : nullptr;
+            const TESForm* form = idle && Field<const void*>(idle, process::kIdleActor) == ref ?
+                Field<const TESForm*>(idle, process::kIdleForm) : nullptr;
+            return form ? form->refID : 0;
+        };
+        uint32_t id = read(IsActor(ref) ? AnimDataOf(static_cast<Actor*>(ref)) : nullptr);
+        // our own player in first person plays it on its first-person animation (PlayerCharacter +0x690)
+        if (!id && ref && ref == Player())
+            id = read(Field<const void*>(ref, 0x690));
+        return id;
+    }
+
 }

@@ -12,6 +12,7 @@ namespace coop
         constexpr uint32_t kTurning = kTurnLeft | kTurnRight;
         constexpr uint32_t kCopied = 0xEC00;
         constexpr float kDirection = 0.38f;
+        constexpr float kDirectionKeep = 0.25f;   // a direction already taken holds down to this
         constexpr uint32_t kDirections = kForward | kBackward | kLeft | kRight;
     }
 
@@ -35,18 +36,32 @@ namespace coop
             m_running = speed > (m_running ? kWalkBelow : kRunAbove);
         }
         uint32_t flags = (in.theirFlags & kCopied) | (m_running ? kRunning : kWalking);
+        // the legs its NPC plays, unless it's far behind
+        if (in.legsAsTheirs && theyMove && off < kCatchUpRun)
+        {
+            m_directions = in.theirFlags & kDirections;
+            return flags | m_directions;
+        }
         if (!m_moving)
+        {
+            m_directions = 0;
             return flags | (in.theirFlags & kTurning);
+        }
         if (speed < 1)
             return flags | (in.theirFlags & kDirections);
 
         float s = std::sin(in.heading), c = std::cos(in.heading);
         float forward = (vx * s + vy * c) / speed;
         float right = (vx * c - vy * s) / speed;
-        if (forward > kDirection) flags |= kForward;
-        if (forward < -kDirection) flags |= kBackward;
-        if (right > kDirection) flags |= kRight;
-        if (right < -kDirection) flags |= kLeft;
-        return flags;
+        auto past = [this](float v, uint32_t direction) {
+            return v > ((m_directions & direction) ? kDirectionKeep : kDirection);
+        };
+        uint32_t directions = 0;
+        if (past(forward, kForward)) directions |= kForward;
+        if (past(-forward, kBackward)) directions |= kBackward;
+        if (past(right, kRight)) directions |= kRight;
+        if (past(-right, kLeft)) directions |= kLeft;
+        m_directions = directions;
+        return flags | directions;
     }
 }

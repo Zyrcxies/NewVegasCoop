@@ -27,6 +27,21 @@ namespace coop
         return news;
     }
 
+    bool IsSharedGlobal(uint32_t formId, const std::string& editorId, bool constant,
+        const std::vector<std::string>& loadOrder)
+    {
+        size_t index = formId >> 24;
+        if (constant || index >= loadOrder.size() || !IsGameFile(loadOrder[index]))
+            return false;
+        static const char* const kNot[] = {"GameHour", "GameDaysPassed", "GameDay", "GameMonth", "GameYear", "TimeScale",
+            "FortuneFinderOdds", "ScroungerOdds", "FortuneFinderChangeOdds", "FollowerWaitTime",
+            "FollowerChatterPercentage", "DemoVatsCameraGlobal"};
+        for (const char* n : kNot)
+            if (_stricmp(n, editorId.c_str()) == 0)
+                return false;
+        return true;
+    }
+
     bool IsGameFile(const std::string& name)
     {
         static const char* const kFiles[] = {"FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm",

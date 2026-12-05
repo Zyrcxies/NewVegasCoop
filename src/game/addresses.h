@@ -163,6 +163,8 @@ namespace game::addr
     constexpr uintptr_t kLevelUpCombatCalls[] = {0x0077C58C, 0x0077D6BE};
     constexpr uintptr_t kTakeOffItem = 0x004C0CF0;
     constexpr uintptr_t kRemoveAllTakeOffCall = 0x004CE913;
+    constexpr uintptr_t kReputationAdd = 0x00615730;      // TESReputation: (kind, amount), kind 1 fame, 0 infamy
+    constexpr uintptr_t kReputationRemove = 0x00615A00;
 }
 
 namespace game::mover
@@ -339,6 +341,8 @@ namespace game::layout
     constexpr uintptr_t kCellSetFlag10 = 0x00551440;
     constexpr uintptr_t kCellState = 0x00450FD0;
     constexpr uintptr_t kCellAttachStart = 0x00552970;
+    constexpr uintptr_t kCellAttachPortalGraphCall = 0x00552AAC;   // in kCellAttachStart: the scene's portal graph set
+    constexpr uintptr_t kSetPortalGraph = 0x00B5DDF0;
     constexpr uintptr_t kCellAttachFinish = 0x0054BCF0;
     constexpr uintptr_t kCellDetach = 0x00552BD0;
     constexpr uintptr_t kCellNode = 0x00545CF0;
@@ -454,6 +458,7 @@ namespace game::layout
     constexpr uint32_t kMarkerName = 0x04;
     constexpr uint32_t kMarkerFlags = 0x0C;
     constexpr uint8_t kMarkerCanTravel = 2;
+    constexpr uint8_t kMarkerVisible = 1;
     constexpr uint32_t kDataHandlerQuests = 0x118;
     constexpr uint32_t kQuestFlags = 0x3C;
     constexpr uint32_t kQuestDelay = 0x40;

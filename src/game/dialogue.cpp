@@ -9,6 +9,9 @@
 #include "game/progress.h"
 #include "log.h"
 
+#include "nvse/GameForms.h"
+#include "nvse/GameObjects.h"
+
 #include <windows.h>
 
 #include <cstring>
@@ -95,6 +98,111 @@ namespace game
         }
     }
 
+    namespace
+    {
+        // TESNPC::Activate / TESCreature::Activate (vtable slot 73): our player activating someone
+        constexpr int kActivateSlot = 73;
+        constexpr int kServiceQuestion = 17;
+        constexpr uintptr_t kNpcActivate = 0x00607990;
+        uintptr_t g_activateOriginal[2] = {};
+
+        template <int K>
+        bool __fastcall BusyActivate(void* base, void*, TESObjectREFR* target, TESObjectREFR* by, bool item, void* object,
+            int count)
+        {
+            if (g_dialogue && by && by == Player() && target && !item && g_dialogue->RefuseBusyTalk(target))
+                return false;
+            using Fn = bool(__thiscall*)(void*, TESObjectREFR*, TESObjectREFR*, bool, void*, int);
+            return reinterpret_cast<Fn>(g_activateOriginal[K])(base, target, by, item, object, count);
+        }
+
+        int g_activateSlot = -1;
+
+        bool HookActivate(uint32_t baseId, uint8_t type, int k, const void* hook)
+        {
+            TESForm* base = LookupForm(baseId);
+            if (!base || base->typeID != type)
+            {
+                LOG_WARN("Dialogue: base %08X isn't the expected kind (type %d)", baseId, base ? base->typeID : -1);
+                return false;
+            }
+            auto* table = *reinterpret_cast<uintptr_t**>(base);
+            if (k == 0)
+                for (int i = 0; i < 160 && g_activateSlot < 0; ++i)
+                    if (table[i] == kNpcActivate)
+                        g_activateSlot = i;
+            if (g_activateSlot < 0)
+            {
+                LOG_WARN("Dialogue: the NPC Activate function isn't in its table (slot %d holds %08X)", kActivateSlot,
+                    static_cast<unsigned>(table[kActivateSlot]));
+                return false;
+            }
+            auto* slot = table + g_activateSlot;
+            uintptr_t was = *slot;
+            if (was < 0x00401000 || was >= 0x00FE0000 || (k == 0 && was != kNpcActivate))
+            {
+                LOG_WARN("Dialogue: Activate slot %d of %08X holds %08X: left alone", g_activateSlot, baseId,
+                    static_cast<unsigned>(was));
+                return false;
+            }
+            LOG_DEBUG("Dialogue: Activate is slot %d (%08X) for %08X", g_activateSlot, static_cast<unsigned>(was), baseId);
+            DWORD old;
+            if (!VirtualProtect(slot, 4, PAGE_READWRITE, &old))
+                return false;
+            g_activateOriginal[k] = was;
+            *slot = reinterpret_cast<uintptr_t>(hook);
+            VirtualProtect(slot, 4, old, &old);
+            return true;
+        }
+    }
+
+    bool Dialogue::RefuseBusyTalk(TESObjectREFR* target)
+    {
+        if (!m_coop || !m_coop->InGame() || !IsActor(target) || IsDead(target) || InMenu())
+            return false;
+        uint32_t npc = HostRef(target);
+        if (!npc || m_coop->MayTalk(npc))
+            return false;
+        int other = m_coop->Talk().TalkerOf(npc, m_coop->MyPlayerId());
+        std::string who = other >= 0 ? m_coop->NameOf(static_cast<uint8_t>(other)) : "Someone";
+        bool sells = IsMerchant(target), repairs = OffersRepair(target);
+        if (sells && repairs)
+        {
+            m_serviceNpc = RefId(target);
+            AskChoice(who + " is talking to " + Name(target) + ".", {"Trade", "Repair", "Never mind"}, kServiceQuestion);
+            LOG_INFO("Dialogue: %s is talking to %s; asking: trade or repair", who.c_str(), Name(target));
+            return true;
+        }
+        if (sells && ShowBarter(target))
+        {
+            Notify((who + " is talking to them. You can still trade.").c_str());
+            LOG_INFO("Dialogue: %s is talking to %s; opened the trade screen, no conversation", who.c_str(),
+                Name(target));
+            return true;
+        }
+        if (repairs && ShowRepair(target))
+        {
+            Notify((who + " is talking to them. You can still have things repaired.").c_str());
+            LOG_INFO("Dialogue: %s is talking to %s; opened the repair screen, no conversation", who.c_str(),
+                Name(target));
+            return true;
+        }
+        Notify((who + " is talking to them right now.").c_str());
+        LOG_INFO("Dialogue: %s is talking to %s; no conversation opened", who.c_str(), Name(target));
+        return true;
+    }
+
+    void Dialogue::HookBusyTalk()
+    {
+        if (m_busyHooked || !LookupForm(0x00000007))
+            return;
+        m_busyHooked = true;
+        bool npcs_ = HookActivate(0x00000007, kFormType_TESNPC, 0, reinterpret_cast<const void*>(&BusyActivate<0>));
+        bool creatures = HookActivate(0x000F3D53, kFormType_TESCreature, 1, reinterpret_cast<const void*>(&BusyActivate<1>));
+        LOG_INFO("Dialogue: talking to someone another player talks to is refused up front (NPCs %s, creatures %s)",
+            npcs_ ? "yes" : "no", creatures ? "yes" : "no");
+    }
+
     void Dialogue::Install(coop::Coop& coop, const Npcs& npcs, Progress& progress)
     {
         if (g_original)
@@ -154,11 +262,11 @@ namespace game
         bool ours = host ? !(m_greetDecided && m_greetTo != m_coop->MyPlayerId()) :
             m_openSince ? m_ours : now - m_lastActivate <= kOurConversationMs || SentByOwnUse(speaker, false) ||
             HostSentGreeting(speaker, now);
-        if (!ours || !m_coop->MayTalk())
+        if (!ours || !m_coop->MayTalk(HostRef(speaker)))
         {
             ++m_linesSkipped;
             LOG_INFO("Dialogue: line %08X's script not run here (%s)", TopicInfoId(info),
-                ours ? "someone else is talking" : host ? "another player's greeting" :
+                ours ? "someone else is talking to them" : host ? "another player's greeting" :
                 "an NPC started this conversation here");
             return;
         }
@@ -185,11 +293,27 @@ namespace game
             onEnd ? "end" : "start", gainedXp, gainedKarma);
     }
 
+    // a line said in another player's conversation is marked said here too (TESTopicInfo +0x22, the byte
+    // ResetSaidOnceFlags 0x61F280 clears)
+    void MarkLineSaid(void* info)
+    {
+        if (!info)
+            return;
+        uint8_t& said = *(static_cast<uint8_t*>(info) + 0x22);
+        if (said)
+            return;
+        said = 1;
+        using MarkFn = void(__thiscall*)(void*, uint32_t);
+        reinterpret_cast<MarkFn>((*static_cast<void***>(info))[0x12])(info, 0x80000000u);
+        LOG_DEBUG("Dialogue: line %08X marked said here (said in another player's game)", TopicInfoId(info));
+    }
+
     void Dialogue::RunForFriend(uint8_t player, const net::DialogueLine& line)
     {
         m_lastFriendLine = player;
         m_lastFriendLineAt = GetTickCount();
         void* info = TopicInfo(line.info);
+        MarkLineSaid(info);
         TESObjectREFR* speaker = LookupRef(line.speaker);
         if (!info || !speaker || !IsActor(speaker))
             return LOG_WARN("Dialogue: %s's line %08X said by %08X: %s", m_coop->NameOf(player).c_str(), line.info,
@@ -252,6 +376,17 @@ namespace game
 
     void Dialogue::Update(uint32_t now)
     {
+        HookBusyTalk();
+        if (m_serviceNpc)
+            if (int choice = TakeChoice(kServiceQuestion); choice != -1)
+            {
+                TESObjectREFR* npc = LookupRef(m_serviceNpc);
+                m_serviceNpc = 0;
+                if (npc && choice == 0)
+                    ShowBarter(npc);
+                else if (npc && choice == 1)
+                    ShowRepair(npc);
+            }
         m_thread = GetCurrentThreadId();
         if (!m_coop || !m_coop->InGame())
         {
@@ -267,6 +402,15 @@ namespace game
             m_lastActivate = now;
         bool open = InDialogue();
         TESObjectREFR* partner = open ? DialoguePartner() : nullptr;
+        uint32_t asOf = m_lastUpdateAt && now - m_lastUpdateAt > 500 ? m_lastUpdateAt : now;
+        m_lastUpdateAt = now;
+        if (m_barterWith && !open && static_cast<int32_t>(now - m_barterAt) >= 0)
+        {
+            TESObjectREFR* merchant = LookupRef(m_barterWith);
+            m_barterWith = 0;
+            if (merchant && !InMenu() && ShowBarter(merchant))
+                LOG_INFO("Dialogue: %s is busy talking; opened their trade screen instead", Name(merchant));
+        }
         if (!open)
         {
             if (m_openSince && m_ours && !m_closed)
@@ -284,7 +428,7 @@ namespace game
         {
             m_openSince = now ? now : 1;
             bool sent = SentByOwnUse(partner, true);
-            m_ourPlayerStarted = now - m_lastActivate <= kOurConversationMs || OwnUseHoldsControls() || sent;
+            m_ourPlayerStarted = static_cast<int32_t>(asOf - m_lastActivate) <= static_cast<int32_t>(kOurConversationMs) || OwnUseHoldsControls() || sent;
             if (!host && !m_ourPlayerStarted && HostSentGreeting(partner, now))
             {
                 m_ourPlayerStarted = true;
@@ -347,7 +491,7 @@ namespace game
                 partner ? Name(partner) : "?", partner ? RefId(partner) : 0);
         }
         if (open && !m_closed && now - m_openSince >= kSettleConversationMs &&
-            (!m_ours || !m_coop->MayTalk() || m_handingOff))
+            (!m_ours || !m_coop->MayTalk(npc) || m_handingOff))
         {
             m_closed = true;
             ++m_closedCount;
@@ -357,9 +501,17 @@ namespace game
                 LOG_INFO("Dialogue: %s's greeting is another player's; ours closed", partner ? Name(partner) : "?");
             else if (m_ours)
             {
-                std::string who = m_coop->NameOf(m_coop->Talk().Talker());
-                LOG_INFO("Dialogue: %s is talking; our conversation closed", who.c_str());
-                Notify((who + " is already talking to someone. One conversation at a time.").c_str());
+                int other = m_coop->Talk().TalkerOf(npc, m_coop->MyPlayerId());
+                std::string who = other >= 0 ? m_coop->NameOf(static_cast<uint8_t>(other)) : "Someone";
+                LOG_INFO("Dialogue: %s is talking to them; our conversation closed", who.c_str());
+                if (IsMerchant(partner))
+                {
+                    m_barterWith = RefId(partner);
+                    m_barterAt = now + 300;
+                    Notify((who + " is talking to them. You can still trade.").c_str());
+                }
+                else
+                    Notify((who + " is already talking to them. Wait for them to finish.").c_str());
             }
             else
                 LOG_INFO("Dialogue: an NPC started a conversation with us; closing it (the host's game runs those)");
@@ -369,7 +521,7 @@ namespace game
         if (host)
             for (const coop::Coop::DialogueLineFrom& l : m_coop->TakeDialogueLines())
                 RunForFriend(l.playerId, l.line);
-        Subtitles(open && talking && m_coop->MayTalk(), partner, now);
+        Subtitles(open && talking && m_coop->MayTalk(npc), partner, now);
 
         if (coop::IsDue(now, m_nextLog))
         {
@@ -527,6 +679,8 @@ namespace game
                         r.response = static_cast<uint8_t>(spoken.response);
                         r.text = said;
                         m_coop->ShareSubtitle(r);
+                        if (m_talkLogSettings.on)
+                            m_talkLog.Add(coop::TalkLine(m_coop->NameOf(m_coop->MyPlayerId()), said), now, true);
                         LOG_DEBUG("Dialogue: we say \"%s\" (line %08X; shared)", said.c_str(), spoken.info);
                     }
                 }
@@ -583,6 +737,8 @@ namespace game
                     m_talkLog.Add(coop::TalkLine(m_coop->NameOf(s.playerId), s.text), now);
                 continue;
             }
+            if (s.info)
+                MarkLineSaid(TopicInfo(s.info));
             if (s.stop)
             {
                 if (s.speaker == m_heardSpeaker)

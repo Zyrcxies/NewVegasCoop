@@ -19,10 +19,12 @@ namespace game
     {
     public:
         void Update(const coop::Coop& coop, uint32_t now, const coop::Pose& myPose, bool cutscene = false);
+        void Leaving(uint8_t playerId, uint32_t now, uint32_t theirSpace = 0);
         void RemoveAll();
         void Forget();
         std::vector<uint32_t> RefIds() const;
         TESObjectREFR* Character(uint8_t playerId) const;
+        bool Shown(uint8_t playerId) const;
         void Attack(uint8_t playerId, uint8_t shots, bool release = false, bool reload = false);
         bool IsStandIn(const TESObjectREFR* ref) const { return PlayerIdOf(ref) >= 0; }
         int PlayerIdOf(const TESObjectREFR* ref) const;
@@ -39,18 +41,28 @@ namespace game
             bool onMap = false;
             std::string anim;
             std::vector<std::string> modAnims;
+            uint32_t animGear = 0;
+            uint32_t animStuckSince = 0;
             uint32_t nextHoldAt = 0;
             uint32_t nextAnimCheckAt = 0;
             bool ghost = false;
             bool hidden = false;
+            bool elsewhere = false;
+            bool farHidden = false;
+            bool apartFirst = false;
             uint32_t nextCalmAt = 0;
             bool loading = true;
             uint32_t spawnedAt = 0;
             uint32_t retryAt = 0;
             uint32_t nextBringAt = 0;
+            uint32_t nextBufferLog = 0;
+            uint8_t crippledShown = 0;
+            uint32_t nextCrippledAt = 0;
             uint32_t looksSeen = 0;
             uint32_t nextLooksAt = 0;
             coop::FaceTone face;
+            uint32_t redressAt = 0;
+            uint32_t redressedAt = 0;
         };
         bool Spawn(const coop::RemotePlayer& remote, Entry& e, uint32_t now, const net::PlayerLooks* looks);
         static TESObjectREFR* Live(const Entry& e);

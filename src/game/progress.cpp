@@ -17,6 +17,7 @@ namespace game
         constexpr uint32_t kLookMs = 250;
         constexpr uint32_t kReputationLookMs = 1000;
         constexpr uint32_t kReputationResendMs = 10000;
+        constexpr uint32_t kReputationAnswerMs = 3000;
         constexpr uint32_t kQuietAfterJoinMs = 10000;
         constexpr uint32_t kTravelLookMs = 2000;
     }
@@ -30,6 +31,7 @@ namespace game
                 m_watcher.Forget();
                 m_sentReputations.clear();
                 m_reputationWatcher.Forget();
+                m_reputationAsked.clear();
                 m_travelWatcher.Forget();
                 m_joins = 0;
                 m_travelJoins = 0;
@@ -121,6 +123,21 @@ namespace game
         }
         if (host && !relay.empty())
             coop.ShareTravelMarkers(relay);
+        std::vector<uint32_t> shownRelay;
+        for (uint32_t id : coop.TakeShownMarkers())
+        {
+            TESObjectREFR* marker = LookupRef(id);
+            if (!marker || std::find(m_mapMarkers.begin(), m_mapMarkers.end(), marker) == m_mapMarkers.end())
+                continue;
+            if (m_shownWatcher.Look(id))
+                shownRelay.push_back(id);
+            if (MarkerShown(marker))
+                continue;
+            ShowMarker(marker);
+            LOG_INFO("Progress: %08X %s is on the map now (someone else's story showed it)", id, MarkerName(marker).c_str());
+        }
+        if (host && !shownRelay.empty())
+            coop.ShareShownMarkers(shownRelay);
         if (unlocked == 1 && !lastName.empty())
             Notify(("Fast travel unlocked: " + lastName).c_str());
         else if (unlocked > 1)
@@ -133,6 +150,17 @@ namespace game
         {
             m_travelJoins = coop.Joins();
             m_travelWatcher.Forget();
+            m_shownWatcher.Forget();
+        }
+        std::vector<uint32_t> shown;
+        for (TESObjectREFR* marker : m_mapMarkers)
+            if (MarkerShown(marker) && !CanTravelTo(marker) && m_shownWatcher.Look(RefId(marker)))
+                shown.push_back(RefId(marker));
+        if (!shown.empty())
+        {
+            coop.ShareShownMarkers(shown);
+            LOG_INFO("Progress: told the %s about %zu places on our map we haven't found yet", host ? "friends" : "host",
+                shown.size());
         }
         std::vector<uint32_t> mine;
         for (TESObjectREFR* marker : m_mapMarkers)
@@ -162,13 +190,10 @@ namespace game
                     {
                         float fame = std::clamp(r.fame + g.fame, 0.0f, net::kMaxReputation);
                         float infamy = std::clamp(r.infamy + g.infamy, 0.0f, net::kMaxReputation);
+                        ChangeReputation(r.form, fame - r.fame, infamy - r.infamy);
                         WriteReputation(r.form, fame, infamy);
                         LOG_INFO("Progress: %s's game changed reputation %08X %s (fame %+.0f, infamy %+.0f); so does "
                             "ours", coop.NameOf(playerId).c_str(), r.form, r.name.c_str(), g.fame, g.infamy);
-                        if (!r.name.empty() && g.fame > 0)
-                            Notify(("Fame gained with " + r.name).c_str());
-                        if (!r.name.empty() && g.infamy > 0)
-                            Notify(("Infamy gained with " + r.name).c_str());
                     }
             std::vector<net::Reputation> send;
             for (const ReputationInfo& r : ReadReputations())
@@ -200,6 +225,7 @@ namespace game
             if (m_reputationWatcher.Look(r.form, r.fame, r.infamy, g.fame, g.infamy))
             {
                 gains.push_back(g);
+                m_reputationAsked[r.form] = now + kReputationAnswerMs;
                 ++m_reputationsShared;
                 LOG_INFO("Progress: our game changed reputation %08X %s (fame %+.0f, infamy %+.0f); told the host",
                     r.form, r.name.c_str(), g.fame, g.infamy);
@@ -208,24 +234,29 @@ namespace game
         if (!gains.empty())
             coop.ShareReputationGains(gains);
         for (const net::Reputation& h : heard)
-            m_reputationWatcher.Heard(h.form, h.fame, h.infamy);
-        for (const net::Reputation& h : heard)
         {
             for (const ReputationInfo& r : mine)
             {
-                if (r.form != h.form || (r.fame == h.fame && r.infamy == h.infamy))
+                if (r.form != h.form)
                     continue;
+                bool same = r.fame == h.fame && r.infamy == h.infamy;
+                auto asked = m_reputationAsked.find(h.form);
+                if (asked != m_reputationAsked.end())
+                {
+                    // the host's numbers from before our change got there: ours stand until the answer
+                    if (!same && !coop::IsDue(now, asked->second))
+                        continue;
+                    m_reputationAsked.erase(asked);
+                }
+                m_reputationWatcher.Heard(h.form, h.fame, h.infamy);
+                if (same)
+                    continue;
+                if (!quiet)
+                    ChangeReputation(h.form, h.fame - r.fame, h.infamy - r.infamy);
                 WriteReputation(h.form, h.fame, h.infamy);
                 ++m_reputationsSet;
                 LOG_DEBUG("Progress: reputation %08X %s set to the host's (fame %.0f -> %.0f, infamy %.0f -> %.0f)",
                     h.form, r.name.c_str(), r.fame, h.fame, r.infamy, h.infamy);
-                if (!quiet && !r.name.empty())
-                {
-                    if (h.fame > r.fame)
-                        Notify(("Fame gained with " + r.name).c_str());
-                    if (h.infamy > r.infamy)
-                        Notify(("Infamy gained with " + r.name).c_str());
-                }
             }
         }
     }

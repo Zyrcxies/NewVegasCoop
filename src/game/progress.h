@@ -18,7 +18,7 @@ namespace game
     {
     public:
         void Update(coop::Coop& coop, uint32_t now);
-        void Forget() { m_watcher.Forget(); m_reputationWatcher.Forget(); m_travelWatcher.Forget(); }
+        void Forget() { m_watcher.Forget(); m_reputationWatcher.Forget(); m_travelWatcher.Forget(); m_shownWatcher.Forget(); }
         void Expect(int32_t xp, int32_t karma) { m_watcher.Expect(xp, karma); }
 
     private:
@@ -27,10 +27,12 @@ namespace game
         coop::ProgressWatcher m_watcher;
         coop::ReputationWatcher m_reputationWatcher;
         coop::TravelWatcher m_travelWatcher;
+        coop::TravelWatcher m_shownWatcher;
         std::vector<TESObjectREFR*> m_mapMarkers;
         uint32_t m_nextTravelLook = 0, m_travelJoins = 0;
         uint32_t m_nextLook = 0, m_nextReputationLook = 0, m_nextReputationResend = 0;
         std::map<uint32_t, std::pair<float, float>> m_sentReputations;
+        std::map<uint32_t, uint32_t> m_reputationAsked;   // our changes the host hasn't answered yet: until when
         uint32_t m_joins = 0;
         uint32_t m_quietUntil = 0;
         bool m_wasInGame = false;
