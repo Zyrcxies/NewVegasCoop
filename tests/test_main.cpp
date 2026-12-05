@@ -5942,6 +5942,10 @@ TEST(a_wait_vote_reaches_everyone_and_everyone_waits)
         for (auto& e : a.TakeWaitEvents()) atA.push_back(e);
         for (auto& e : b.TakeWaitEvents()) atB.push_back(e);
     };
+    auto settle = [&] {
+        RunUntil({&host, &a, &b}, [&] { take(); return false; }, 300);
+        atHost.clear(), atA.clear(), atB.clear();
+    };
     a.AskToWait(6, false);
     CHECK(RunUntil({&host, &a, &b}, [&] { take(); return !atHost.empty() && !atB.empty(); }));
     CHECK(atHost[0].kind == Kind::Asked && atHost[0].requester == a.MyPlayerId() && atHost[0].hours == 6);
@@ -5951,7 +5955,7 @@ TEST(a_wait_vote_reaches_everyone_and_everyone_waits)
     CHECK(RunUntil({&host, &a, &b}, [&] { take(); return atA.size() == 1 && atB.size() == 2 && atHost.size() == 2; }));
     CHECK(atA[0].kind == Kind::Start && atA[0].hours == 6 && !atA[0].sleep);
     CHECK(atB[1].kind == Kind::Start && atHost[1].kind == Kind::Start);
-    atHost.clear(), atA.clear(), atB.clear();
+    settle();
     host.AskToWait(8, true);
     CHECK(RunUntil({&host, &a, &b}, [&] { take(); return !atA.empty() && !atB.empty(); }));
     CHECK(atA[0].kind == Kind::Asked && atA[0].sleep && atHost.empty());
@@ -5959,13 +5963,13 @@ TEST(a_wait_vote_reaches_everyone_and_everyone_waits)
     CHECK(RunUntil({&host, &a, &b}, [&] { take(); return atHost.size() == 1 && atA.size() == 2; }));
     CHECK(atHost[0].kind == Kind::Refused && atHost[0].refusedBy == b.MyPlayerId());
     CHECK(atA[1].kind == Kind::Refused);
-    atHost.clear(), atA.clear(), atB.clear();
+    settle();
     a.AskToWait(2, false);
     CHECK(RunUntil({&host, &a, &b}, [&] { take(); return !atB.empty(); }));
     a.AskToWait(0, false);
     CHECK(RunUntil({&host, &a, &b}, [&] { take(); return atB.size() == 2; }));
     CHECK(atB[1].kind == Kind::Refused && atB[1].refusedBy == kNobody);
-    atHost.clear(), atA.clear(), atB.clear();
+    settle();
     a.AskToWait(3, false);
     CHECK(RunUntil({&host, &a, &b}, [&] { take(); return !atHost.empty() && !atB.empty(); }));
     b.AnswerWait(true);
@@ -7390,21 +7394,34 @@ TEST(friends_face_gets_its_skin_tone_on_each_head_the_game_builds)
           face.TimeToLook(1000 + FaceTone::kLookMs));
     CHECK(!face.Check(0, true, 1000));
     CHECK(!face.Check(0x1000, false, 1000));
-    CHECK(face.Check(0x1000, true, 1000));
-    face.Made(0x1000, 1000);
-    CHECK(!face.Check(0x2000, true, 1000 + FaceTone::kSettleMs - 1));
-    CHECK(!face.Check(0x2000, true, 1000 + FaceTone::kEveryMs));
-    CHECK(!face.Check(0x2000, true, 999999));
-    CHECK(face.Check(0x3000, true, 1000000));
-    face.Made(0x3000, 1000000);
-    CHECK(!face.Check(0x3000, true, 1000000 + FaceTone::kSettleMs));
-    CHECK(!face.Check(0x4000, true, 1000000 + FaceTone::kSettleMs + 1));
-    CHECK(face.Check(0x4000, true, 1000000 + FaceTone::kEveryMs));
+    CHECK(!face.Check(0x1000, true, 1000));
+    CHECK(!face.Check(0x1000, true, 1000 + FaceTone::kStableMs - 1));
+    CHECK(face.Check(0x1000, true, 1000 + FaceTone::kStableMs));
+    const uint32_t t = 1000 + FaceTone::kStableMs;
+    face.Made(0x1000, t);
+    CHECK(!face.Check(0x2000, true, t + FaceTone::kSettleMs - 1));
+    CHECK(!face.Check(0x2000, true, t + FaceTone::kSettleMs + FaceTone::kStableMs + 1));
+    const uint32_t g = 1000000;
+    CHECK(!face.Check(0x3000, true, g));
+    CHECK(!face.Check(0x3000, true, g + FaceTone::kStableMs - 1));
+    CHECK(face.Check(0x3000, true, g + FaceTone::kStableMs));
+    face.Made(0x3000, g + FaceTone::kStableMs);
+    CHECK(!face.Check(0x4000, true, g + FaceTone::kStableMs + 1));
+    CHECK(!face.Check(0x5000, true, g + 100000));
+    CHECK(!face.Check(0x6000, true, g + 100000 + FaceTone::kStableMs));
+    CHECK(face.Check(0x6000, true, g + 100000 + 2 * FaceTone::kStableMs));
+    FaceTone late;
+    late.Made(0x7000, 5000);
+    CHECK(!late.Check(0x8000, true, 5000 + FaceTone::kSettleMs + 1000));
+    CHECK(!late.Check(0x8000, true, 5000 + FaceTone::kSettleMs + 1000 + FaceTone::kStableMs + 1));
+    CHECK(!late.Check(0x8000, true, 5000 + 200000));
+    CHECK(!late.Check(0x9000, true, 300000));
+    CHECK(late.Check(0x9000, true, 300000 + FaceTone::kStableMs));
     FaceTone wrap;
-    wrap.Made(0x1000, 0xFFFFFFFFu - FaceTone::kEveryMs + 1);
-    CHECK(!wrap.Check(0x1000, true, 0xFFFFFFFFu));
+    wrap.Made(0x1000, 0xFFFFFFFFu - FaceTone::kSettleMs + 1);
     CHECK(!wrap.Check(0x2000, true, 0xFFFFFFFFu));
-    CHECK(wrap.Check(0x2000, true, 1));
+    CHECK(!wrap.Check(0x3000, true, FaceTone::kEveryMs));
+    CHECK(wrap.Check(0x3000, true, FaceTone::kEveryMs + FaceTone::kStableMs));
 }
 
 TEST(far_interiors_follow_friends_in_other_interiors)

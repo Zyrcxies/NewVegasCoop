@@ -232,6 +232,7 @@ namespace game
         Script* g_pcAddPackage = nullptr;
         Script* g_pcRemovePackage = nullptr;
         Script* g_teammates = nullptr;
+        Script* g_setPersistent = nullptr;
         Script* g_isWaiting = nullptr;
         Script* g_setWaiting = nullptr;
         Script* g_followPackage = nullptr;
@@ -1723,6 +1724,11 @@ namespace game
         g_isTeammate = Compile("is teammate",
             "Begin Function {}\n"
             "  SetFunctionValue GetPlayerTeammate\n"
+            "End\n");
+        g_setPersistent = Compile("set persistent",
+            "int iOn\n"
+            "Begin Function {iOn}\n"
+            "  SetPersistent iOn\n"
             "End\n");
         g_teammates = Compile("teammates",
             "array_var aTeam\n"

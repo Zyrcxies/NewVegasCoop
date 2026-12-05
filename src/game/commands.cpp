@@ -295,10 +295,26 @@ namespace game
         constexpr uint32_t kOwnUseTalkerMs = 15000;
         TESObjectREFR* g_ownUseTalkNow = nullptr;
 
+        // a line typed in the console (open, 0x11DEA2E, and its script one made while playing, not a plugin's): the
+        // player's own, not a quest's
+        bool TypedInConsole(const Script* script)
+        {
+            return script && (script->refID == 0 || (script->refID >> 24) == 0xFF) && !g_ourScripts.count(script) &&
+                *reinterpret_cast<const uint8_t*>(0x011DEA2E) != 0;
+        }
+
         template <int I>
         bool WatchedCommand(COMMAND_ARGS)
         {
             const Watched& w = g_watched[I];
+            if (thisObj && thisObj == Player() && TypedInConsole(scriptObj))
+            {
+                static int s_logged = 0;
+                if (s_logged++ < 10)
+                    LOG_INFO("Scripted: %s typed in the console on our player: ours alone", w.name);
+                return w.original(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
+                    opcodeOffsetPtr);
+            }
             coop::UseCommandFacts facts;
             facts.replaying = g_holdPlayerEffects != 0;
             facts.onOurPlayer = !w.popup && thisObj && thisObj == Player();

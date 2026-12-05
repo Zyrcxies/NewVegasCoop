@@ -1739,6 +1739,23 @@ namespace game
         *reinterpret_cast<float*>(reinterpret_cast<char*>(rep) + layout::kReputationInfamy) = infamy;
     }
 
+    // the game's own add and remove, for the HUD note and the rank box
+    void ChangeReputation(uint32_t form, float fame, float infamy)
+    {
+        TESForm* rep = LookupForm(form);
+        if (!rep || rep->typeID != kFormType_TESReputation)
+            return;
+        using ChangeFn = void(__thiscall*)(TESForm*, int, float);
+        const float by[2] = {infamy, fame};
+        for (int kind = 1; kind >= 0; --kind)
+        {
+            if (by[kind] > 0)
+                reinterpret_cast<ChangeFn>(addr::kReputationAdd)(rep, kind, by[kind]);
+            else if (by[kind] < 0)
+                reinterpret_cast<ChangeFn>(addr::kReputationRemove)(rep, kind, -by[kind]);
+        }
+    }
+
     void Greet(TESObjectREFR* actor)
     {
         if (g_greet && actor)
@@ -2442,6 +2459,12 @@ namespace game
     }
 
     std::vector<uint32_t> Teammates() { return FormList(g_teammates, Player()); }
+
+    void SetPersistent(TESObjectREFR* ref, bool on)
+    {
+        if (g_setPersistent && ref)
+            g_scripts->CallFunctionAlt(g_setPersistent, ref, 1, static_cast<uint32_t>(on ? 1 : 0));
+    }
 
     bool IsWaiting(TESObjectREFR* ref) { return ref && Number(g_isWaiting, ref) != 0; }
 

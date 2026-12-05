@@ -252,6 +252,7 @@ namespace game
     extern Script* g_pcAddPackage;
     extern Script* g_pcRemovePackage;
     extern Script* g_teammates;
+    extern Script* g_setPersistent;
     extern Script* g_isWaiting;
     extern Script* g_setWaiting;
     extern Script* g_followPackage;
