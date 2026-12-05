@@ -8,6 +8,8 @@ the requirements and how to play. Discord: https://discord.gg/dU3g6CZK8F
 
 ## Requirements
 - Fallout: New Vegas on Steam, with [xNVSE](https://github.com/xNVSE/NVSE/releases)
+- These xNVSE plugins: JIP LN NVSE, JohnnyGuitar NVSE, kNVSE and Real Time Menus (co-op won't start without them)
+- Recommended: the usual stability plugins (for example New Vegas Tick Fix and New Vegas Anti Crash); the unmodded game can crash at startup now and then, with or without co-op
 - To build: Visual Studio Community 2026 with "Desktop development with C++", and Git
 
 ## Building

@@ -3,6 +3,8 @@
 #include "game/npcs.h"
 #include "game/far_interior.h"
 #include "game/far_cells.h"
+#include "game/inspector.h"
+#include "game/ragdoll.h"
 
 #include "coop/copy_kill.h"
 #include "coop/levelled_roll.h"
@@ -45,12 +47,22 @@ namespace game
         constexpr uint32_t kMaxGiftsPerCopy = 10;
         constexpr size_t kMaxTakeBacks = 64;
         constexpr uint32_t kSitCheckEveryMs = 250;
-        constexpr uint32_t kStandAfterMs = 1000;
+        constexpr uint32_t kSeatRetryMs = 3000;
+        constexpr uint32_t kSeatStuckMs = 8000;
+        constexpr uint32_t kSitStartsMs = 1500;      // a sit that hasn't started by then won't
+        constexpr uint32_t kAfterExitMs = 400;
+        constexpr uint32_t kSettledMs = 500;
+        constexpr uint32_t kPushWaitMs = 200;
+        constexpr float kOwnPushNear = 150.0f;
+        constexpr uint32_t kEaseTurnsMs = 1500;
+        constexpr uint32_t kSeatLoopMs = 1500;   // seated without its seat's loop for that long: sat down again
+        constexpr int kMakesPerFrame = 3;
         constexpr uint32_t kSwitchOnAfterMs = 3000;
         constexpr uint32_t kSwitchOnHeardMs = 1000;
         constexpr uint32_t kSwitchOnEveryMs = 3000;
         constexpr uint32_t kMaxSwitchOns = 5;
         constexpr uint32_t kHoldLookEveryMs = 250;
+        constexpr uint32_t kAloneHideMs = 4000;
 
         double MsSince(const LARGE_INTEGER& start)
         {
@@ -73,9 +85,14 @@ namespace game
     void Npcs::Share(coop::Coop& coop, uint32_t now, const coop::Pose& myPose, const StandIns& standIns)
     {
         AnswerSpotAsks(coop);
+        Pushes(coop, now, true);
         if (coop.Remotes().empty())
         {
             m_watched.clear();
+            for (const auto& [ref, ours] : m_talkHeld)
+                if (TESObjectREFR* actor = LookupRef(ref); ours && actor && IsActor(actor))
+                    SetRestrained(actor, false);
+            m_talkHeld.clear();
             return;
         }
         if (!coop::IsDue(now, m_nextShare))
@@ -147,18 +164,34 @@ namespace game
                 continue;
             }
             bool dead = IsDead(actor), down = !dead && IsKnockedOut(actor);
+            m_bodies.Share(coop, actor, ref, at, myPose, now);
             Watched w;
             if (auto it = m_watched.find(ref); it != m_watched.end())
                 w = it->second;
             uint8_t flags = net::kNpcDead;
+            uint8_t seatPhase = net::NpcSeat::kNone;
             if (!dead)
             {
                 int sitting = 0;
-                Stance(actor, flags, sitting);
+                NpcStance(actor, flags, sitting);
                 if (down)
                     flags |= net::kNpcDown;
                 if (sitting)
                     flags |= net::kNpcSitting;
+                SeatState seat = ReadSeat(actor);
+                seatPhase = seat.phase;
+                auto sent = m_sentSeats.find(ref);
+                SeatState was = sent == m_sentSeats.end() ? SeatState{} : sent->second;
+                if (was.seat != seat.seat || was.index != seat.index || was.phase != seat.phase)
+                {
+                    coop.SendNpcSeat(net::NpcSeat{ref, seat.seat, seat.index, seat.phase});
+                    if (seat.seat)
+                        m_sentSeats[ref] = seat;
+                    else
+                        m_sentSeats.erase(ref);
+                }
+                if (!down && KnockedState(actor) != 0)
+                    flags |= net::kNpcKnocked;
             }
             bool weaponOut = !dead && !down && (flags & coop::Pose::kWeaponOut);
             int shots = -1;
@@ -176,9 +209,14 @@ namespace game
             float maxHealth = MaxHealth(actor);
             net::NpcState n{ref, at.x, at.y, at.z, at.heading, flags, dead ? uint16_t(0) : MovementFlags(actor),
                 dead ? 0.0f : Clamp(std::round(Health(actor)), -net::kMaxHealth, net::kMaxHealth),
-                maxHealth > 0 ? Clamp(maxHealth, 1, net::kMaxHealth) : 1, dead ? 0 : PlayedIdle(actor),
-                dead ? 0 : w.gun.weapon};
+                maxHealth > 0 ? Clamp(maxHealth, 1, net::kMaxHealth) : 1, dead ? 0 : PlayingIdle(actor),
+                w.gun.weapon};
             if ((n.idle >> 24) == 0xFF)
+                n.idle = 0;
+            // sitting down and getting up play by themselves in the other games
+            if (seatPhase == net::NpcSeat::kSittingDown || seatPhase == net::NpcSeat::kGettingUp)
+                w.seatMoveIdle = n.idle;
+            if (n.idle && n.idle == w.seatMoveIdle)
                 n.idle = 0;
             if ((n.weapon >> 24) == 0xFF)
                 n.weapon = 0;
@@ -186,12 +224,14 @@ namespace game
             n.rolled = RolledAs(actor);
             if (dead)
             {
-                if (coop::IsDue(now, w.nextLimbCheck))
+                uint16_t gone = GoneLimbsMask(actor);
+                if (gone != w.limbs)
                 {
-                    w.limbs = LimbsGone(actor);
-                    w.nextLimbCheck = now + 1000;
+                    w.limbs = gone;
+                    w.exploded = ExplodedLimbs(actor) & gone;
                 }
                 n.limbs = w.limbs;
+                n.exploded = w.exploded;
                 if (!w.diedAt)
                     w.diedAt = now;
                 if (!w.pile && now - w.diedAt < 4000)
@@ -267,18 +307,49 @@ namespace game
             keep.leftSaid = true;
             found.push_back({{false, 0.0f}, {w.lastSpace, n}});
         }
+        {
+            std::map<uint32_t, bool> talked;
+            for (const auto& [player, npc] : coop.Talk().All())
+                if (player != coop.MyPlayerId() && npc)
+                    talked[npc] = false;
+            for (auto& [ref, ours] : talked)
+            {
+                auto held = m_talkHeld.find(ref);
+                if (held != m_talkHeld.end())
+                {
+                    ours = held->second;
+                    continue;
+                }
+                TESObjectREFR* actor = LookupRef(ref);
+                uint32_t bits = 0;
+                if (!actor || !IsActor(actor) || actor == Player() || standIns.IsStandIn(actor) || IsDead(actor) ||
+                    IsTeammate(actor) || !AiStateBits(actor, bits) || (bits & 8))
+                    continue;
+                SetRestrained(actor, true);
+                ours = true;
+                LOG_INFO("NPCs: %s (%08X) is talking with a friend; held still here meanwhile", Name(actor), ref);
+            }
+            for (const auto& [ref, ours] : m_talkHeld)
+                if (!talked.count(ref) && ours)
+                    if (TESObjectREFR* actor = LookupRef(ref); actor && IsActor(actor))
+                    {
+                        SetRestrained(actor, false);
+                        LOG_INFO("NPCs: %s (%08X) done talking with a friend; goes on", Name(actor), ref);
+                    }
+            m_talkHeld.swap(talked);
+        }
         m_watched.swap(watched);
         std::vector<coop::NpcCandidate> candidates;
         for (const auto& f : found)
             candidates.push_back({f.second.first, f.first.first, f.first.second});
         std::vector<net::NpcState> npcs;
         std::vector<uint32_t> spaces;
-        for (size_t i : coop::PickNpcs(candidates, coop::kMaxNpcs))
+        for (size_t i : coop::PickNpcs(candidates, coop::kMaxSharedNpcs))
         {
             spaces.push_back(found[i].second.first);
             npcs.push_back(found[i].second.second);
         }
-        if (found.size() > coop::kMaxNpcs && coop::IsDue(now, m_nextCapNote))
+        if (found.size() > coop::kMaxSharedNpcs && coop::IsDue(now, m_nextCapNote))
         {
             m_nextCapNote = now + 30000;
             std::map<uint32_t, std::pair<int, int>> byPlace;
@@ -294,7 +365,7 @@ namespace game
                 places += part;
             }
             LOG_INFO("NPCs: %zu near the group, more than the %zu shared at once; each place gets its share (%s)",
-                found.size(), coop::kMaxNpcs, places.c_str());
+                found.size(), coop::kMaxSharedNpcs, places.c_str());
         }
         if (found.empty() != m_foundNone)
         {
@@ -377,15 +448,112 @@ namespace game
         }
     }
 
+    void Npcs::PutBackStowedFromSave(float range)
+    {
+        std::vector<TESObjectREFR*> actors;
+        ActorsNear(actors, range);
+        int fixed = 0;
+        for (TESObjectREFR* a : actors)
+        {
+            float x, y, z;
+            coop::Pose at;
+            if (!a || IsEnabled(a))
+                continue;
+            const char* skip = m_stowed.count(RefId(a)) ? "ours now (put away this session)" : !GetPose(a, at) ?
+                "no place (no cell?)" : at.z > -15000.0f ? nullptr : !StartingPosition(a, x, y, z) ? "no starting spot" :
+                at.z > z - 20000.0f ? "not far below its starting spot" : nullptr;
+            if (skip || at.z > -15000.0f)
+            {
+                if (skip)
+                    LOG_DEBUG("NPCs: %s (%08X), switched off at z %.0f: not put back (%s)", Name(a), RefId(a), at.z, skip);
+                continue;
+            }
+            PlaceAt(a, x, y, z);
+            ++fixed;
+            LOG_INFO("NPCs: %s (%08X) was put away under the world in this save; back on its spot (switched off)",
+                Name(a), RefId(a));
+        }
+        if (fixed || range > 1.0e5f)
+            LOG_DEBUG("NPCs: %zu NPCs looked at for ones a save kept under the world; %d put back", actors.size(), fixed);
+    }
+
+    void Npcs::AfterLoad(uint32_t now)
+    {
+        if (InLoadingScreen())
+            return;
+        if (m_strayLookAt && coop::IsDue(now, m_strayLookAt))
+        {
+            m_strayLookAt = 0;
+            m_nextStrayLook = now + 15000;
+            PutBackStowedFromSave(1.0e6f);
+        }
+        else if (!m_strayLookAt && coop::IsDue(now, m_nextStrayLook))
+        {
+            m_nextStrayLook = now + 15000;
+            PutBackStowedFromSave(20000.0f);
+        }
+    }
+
     void Npcs::Update(coop::Coop& coop, uint32_t now, const coop::Pose& myPose, const StandIns& standIns)
     {
         LARGE_INTEGER start;
         QueryPerformanceCounter(&start);
+        {
+            bool hostNear = coop.SplitZones() && coop.GetRole() == coop::Role::Friend;
+            if (!hostNear && coop.GetRole() == coop::Role::Friend)
+                if (auto host = coop.Remotes().find(coop::kHostPlayerId); host != coop.Remotes().end())
+                {
+                    coop::Pose hp;
+                    hostNear = host->second.motion.Newest(hp) && hp.space == myPose.space &&
+                        std::hypot(hp.x - myPose.x, hp.y - myPose.y) < kHostNearForOwnSpawns;
+                }
+            SetHostNearForSpawns(hostNear);
+        }
+        Pushes(coop, now, false);
         UpdateCopies(coop, now, myPose, standIns);
         HoldUnshared(coop, now, myPose, standIns);
         m_updateMs += MsSince(start);
         ++m_updates;
         LogStats(now, coop.Npcs().size());
+    }
+
+    void Npcs::Pushes(coop::Coop& coop, uint32_t now, bool host)
+    {
+        if (coop::IsDue(now, m_nextPushWatch))
+        {
+            m_nextPushWatch = now + 1000;
+            std::vector<TESObjectREFR*> nearby;
+            NearbyActors(nearby);
+            for (TESObjectREFR* a : nearby)
+                WatchPushes(a);
+        }
+        // pushes: the host's on a shared NPC go to friends, a friend's on a copy to the host
+        for (const PushSeen& p : TakePushes())
+        {
+            TESObjectREFR* actor = LookupRef(p.ref);
+            if (!actor || actor == Player() || !net::IsSharedRef(p.ref) || (!host && !m_entries.count(p.ref)))
+                continue;
+            // a friend sends only pushes from near its own player; others are the host character's shove
+            coop::Pose me;
+            if (!host && GetPose(Player(), me) && std::hypot(p.x - me.x, p.y - me.y) > kOwnPushNear)
+                continue;
+            if (!host)
+                m_tippedHere.insert(p.ref);
+            coop.SendNpcPush(net::NpcPush{p.ref, p.x, p.y, p.z, p.force});
+            LOG_DEBUG("NPCs: %s (%08X) was pushed over here (force %.0f); %s", Name(actor), p.ref, p.force,
+                host ? "friends' copies too" : "the host's too");
+        }
+        for (const net::NpcPush& p : coop.TakeNpcPushes())
+        {
+            TESObjectREFR* actor = LookupRef(p.ref);
+            if (!actor || KnockedState(actor) != 0 || !PushLike(actor, p.x, p.y, p.z, p.force))
+                continue;   // down already: pushed here first
+            if (host)
+                coop.SendNpcPush(p);
+            else
+                m_knockedHere.insert(p.ref);
+            LOG_DEBUG("NPCs: %s (%08X) pushed over as in the %s game", Name(actor), p.ref, host ? "friend's" : "host's");
+        }
     }
 
     namespace
@@ -442,6 +610,10 @@ namespace game
                     static_cast<int>(std::floor(s.y / 4096.0f))));
             if (!outOfView)
                 continue;
+            if (h->second.away)
+                continue;
+            h->second.puppet.Release(actor);
+            h->second.away = true;
             h->second.spot = there;
             bool moved = s.space == myPose.space ? (Move(actor, there), true) : MoveIntoPlace(actor, there);
             LOG_INFO("NPCs: %s (%08X): the host's game has it out of our view (%.0f, %.0f in %08X)%s", Name(actor),
@@ -470,11 +642,37 @@ namespace game
         {
             if (m_holds.Count())
                 ReleaseHolds();
+            ShowHiddenUnshared();
             return;
         }
         if (coop::IsDue(now, m_nextHoldLook))
         {
             m_nextHoldLook = now + kHoldLookEveryMs;
+            coop::Pose hostPose;
+            auto hostRemote = coop.Remotes().find(coop::kHostPlayerId);
+            bool hasHost = hostRemote != coop.Remotes().end() && hostRemote->second.motion.Newest(hostPose);
+            auto hostNearTo = [&](TESObjectREFR* a) {
+                coop::Pose at;
+                return hasHost && a && GetPose(a, at) && at.space == hostPose.space &&
+                    std::hypot(hostPose.x - at.x, hostPose.y - at.y) < kHostNearForOwnSpawns;
+            };
+            bool listFull = coop.Npcs().size() >= coop::kMaxSharedNpcs;
+            for (auto it = m_hiddenUnshared.begin(); it != m_hiddenUnshared.end();)
+            {
+                TESObjectREFR* a = LookupRef(*it);
+                if (a && !HostShares(coop, *it) && hostNearTo(a) && !listFull)
+                {
+                    ++it;
+                    continue;
+                }
+                if (a)
+                {
+                    Unstow(a);
+                    LOG_INFO("NPCs: %s (%08X) shown again (%s)", Name(a), *it, HostShares(coop, *it) ?
+                        "the host's game runs it now" : "the host went away");
+                }
+                it = m_hiddenUnshared.erase(it);
+            }
             NearbyActors(m_nearby);
             std::vector<coop::LocalActor> nearby;
             nearby.reserve(m_nearby.size());
@@ -483,22 +681,85 @@ namespace game
                 coop::LocalActor a;
                 a.ref = RefId(actor);
                 a.playerOrStandIn = actor == Player() || standIns.IsStandIn(actor);
-                a.ourCopy = m_entries.count(a.ref) || (net::IsMadeWhilePlaying(a.ref) && HostRefOf(a.ref) != 0);
-                a.sharedByHost = coop.Npcs().count(a.ref) != 0;
+                uint32_t hostRef = HostRefOf(a.ref);
+                a.ourCopy = hostRef && (m_entries.count(hostRef) || net::IsMadeWhilePlaying(a.ref));
+                a.sharedByHost = hostRef && (coop.Npcs().count(hostRef) != 0 || SharedRecently(hostRef, now));
                 a.enabled = IsEnabled(actor);
                 a.alive = !IsDead(actor);
                 a.loaded = Is3DLoaded(actor);
                 coop::Pose at;
                 a.samePlace = GetPose(actor, at) && at.space == myPose.space;
                 nearby.push_back(a);
+                if (!a.sharedByHost && a.alive && m_hostDead.count(a.ref) && !AiThreadsRunning())
+                {
+                    uint8_t& tries = m_reKills[a.ref];
+                    if (tries < 3)
+                    {
+                        ++tries;
+                        KillPlain(actor);
+                        LOG_INFO("NPCs: %s (%08X) is dead in the host's game but came back to life here; dead again "
+                            "(try %u)", Name(actor), a.ref, tries);
+                    }
+                    continue;
+                }
+                bool alone = !a.ourCopy && !a.sharedByHost && !a.playerOrStandIn && a.alive && a.enabled && a.loaded &&
+                    !IsTeammate(actor) &&
+                    !net::IsMadeWhilePlaying(a.ref) && !listFull && !coop.Npcs().empty() && hostNearTo(actor);
+                if (!alone)
+                {
+                    m_aloneSince.erase(a.ref);
+                    continue;
+                }
+                uint32_t since = m_aloneSince.try_emplace(a.ref, now).first->second;
+                if (now - since < kAloneHideMs)
+                    continue;
+                m_aloneSince.erase(a.ref);
+                bool parented = TopEnableParent(actor) != nullptr;
+                if (parented)
+                    Stow(actor);
+                else
+                {
+                    StopFighting(actor);
+                    SetEnabled(actor, false);
+                }
+                m_hiddenUnshared.insert(a.ref);
+                LOG_INFO("NPCs: %s (%08X) isn't in the host's game (the host is close by); %s here", Name(actor),
+                    a.ref, parented ? "put away (it follows an enable parent)" : "switched off");
             }
-            coop::Holds::Changes changes = m_holds.Look(nearby, coop.Npcs().size() >= coop::kMaxNpcs);
+            for (auto it = m_aloneSince.begin(); it != m_aloneSince.end();)
+            {
+                bool still = false;
+                for (const coop::LocalActor& a : nearby)
+                    still = still || a.ref == it->first;
+                it = still ? std::next(it) : m_aloneSince.erase(it);
+            }
+            coop::Holds::Changes changes = m_holds.Look(nearby, coop.Npcs().size() >= coop::kMaxSharedNpcs);
             for (const coop::Holds::Released& r : changes.release)
-                LetGoOfHold(r, coop.Npcs().count(r.ref) || m_entries.count(r.ref));
+                LetGoOfHold(r, HostShares(coop, r.ref) || m_entries.count(HostRefOf(r.ref)));
             for (auto it = m_lastHostSpot.begin(); it != m_lastHostSpot.end();)
                 it = now - it->second.at > kHostSpotMs ? m_lastHostSpot.erase(it) : std::next(it);
             for (uint32_t ref : changes.start)
             {
+                if (net::IsMadeWhilePlaying(ref) && !HostRefOf(ref))
+                {
+                    TESObjectREFR* own = LookupRef(ref);
+                    coop::Pose at;
+                    bool hostNear = false;
+                    if (own && GetPose(own, at))
+                        if (auto host = coop.Remotes().find(coop::kHostPlayerId); host != coop.Remotes().end())
+                        {
+                            coop::Pose hp;
+                            hostNear = host->second.motion.Newest(hp) && hp.space == at.space &&
+                                std::hypot(hp.x - at.x, hp.y - at.y) < kHostNearForOwnSpawns;
+                        }
+                    if (own && (hostNear || coop.SplitZones()))
+                    {
+                        SetEnabled(own, false);
+                        LOG_INFO("NPCs: %s (%08X), made by our game, isn't in the host's game (%s); switched off",
+                            Name(own), ref, hostNear ? "the host is close by" : "the host's game runs our area");
+                        continue;
+                    }
+                }
                 TESObjectREFR* actor = LookupRef(ref);
                 coop::Pose spot;
                 if (!actor || !GetPose(actor, spot))
@@ -521,23 +782,43 @@ namespace game
                 char who[96];
                 snprintf(who, sizeof(who), "%s (%08X, held)", Name(actor), ref);
                 h.puppet.Start(who, kPuppetStatsEveryMs);
-                SetCombatOff(actor, true);
                 m_holds.NoteGhost(ref, IsGhost(actor));
-                SetGhost(actor, true);
                 ++m_holdsStarted;
                 LOG_INFO("NPCs: %s (%08X) is near us but the host's game doesn't share it (not running it there); "
                     "held still", Name(actor), ref);
             }
             AskWhereHeldAre(coop, now, myPose);
+            // died here where the host's game doesn't run the place: it dies there too (quest scripts check)
+            for (auto& [ref, h] : m_heldActors)
+                if (TESObjectREFR* actor = LookupRef(ref); actor && IsActor(actor) && IsDead(actor) && (ref >> 24) != 0xFF &&
+                    m_heldDeaths.size() < 64)
+                    m_heldDeaths.push_back(ref);
+            for (uint32_t ref : std::exchange(m_heldDeaths, {}))
+                if (!coop.HostRunsMyPlace() && m_deathsSent.insert(ref).second)
+                {
+                    coop.ReportHit(ref, 0, true);
+                    LOG_INFO("NPCs: %08X died here, where the host's game doesn't run the place; told the host", ref);
+                }
         }
         for (auto& [ref, h] : m_heldActors)
         {
             TESObjectREFR* actor = LookupRef(ref);
             coop::Pose at;
-            if (coop.Npcs().count(ref) || m_entries.count(ref))
+            if (HostShares(coop, ref) || m_entries.count(HostRefOf(ref)))
                 continue;
-            if (actor && IsActor(actor) && Is3DLoaded(actor) && GetPose(actor, at) && at.space == h.spot.space)
-                h.puppet.Update(actor, h.spot, now);
+            if (!actor || !IsActor(actor) || !GetPose(actor, at))
+                continue;
+            if (h.away)
+            {
+                if (at.space != h.spot.space || IsInteriorPlace(at.space) ||
+                    !IsGridCell(static_cast<int>(std::floor(at.x / 4096.0f)), static_cast<int>(std::floor(at.y / 4096.0f))))
+                    continue;
+                h.away = false;
+                at.flags = 0;
+                at.moves = 0;
+                h.spot = at;
+                LOG_DEBUG("NPCs: %s (%08X), held, came back into our view; held where it is", Name(actor), ref);
+            }
         }
     }
 
@@ -550,16 +831,16 @@ namespace game
         TESObjectREFR* actor = LookupRef(ref);
         if (actor && !IsActor(actor))
             actor = nullptr;
-        if (actor)
-            SetGhost(actor, held.wasGhost);
+        if (actor && it->second.restrainedByUs)
+            SetRestrained(actor, false);
         if (nowOurCopy)
             LOG_INFO("NPCs: %08X, held, is shared by the host now", ref);
         else if (actor)
         {
-            it->second.puppet.Release(actor);
-            SetCombatOff(actor, false);
             LOG_DEBUG("NPCs: %08X, held, is let go (gone from near us)", ref);
         }
+        if (actor && !nowOurCopy && IsDead(actor) && (ref >> 24) != 0xFF && m_heldDeaths.size() < 64)
+            m_heldDeaths.push_back(ref);
         m_heldActors.erase(it);
     }
 
@@ -570,27 +851,52 @@ namespace game
         m_heldActors.clear();
     }
 
-    void Npcs::UpdateCopies(const coop::Coop& coop, uint32_t now, const coop::Pose& myPose, const StandIns& standIns)
+    void Npcs::UpdateCopies(coop::Coop& coop, uint32_t now, const coop::Pose& myPose, const StandIns& standIns)
     {
+        // no copies right after a load or a frame gap: placing an actor while models are queued can crash
+        // TextureLoader::QueueTextureLoad
+        if ((m_lastMakeLook && now - m_lastMakeLook > 1000) || InLoadingScreen())
+            m_nextMakeAt = now + 4000;
+        m_lastMakeLook = now;
+        if (coop::IsDue(now, m_nextLimbHeal))
+        {
+            m_nextLimbHeal = now + 3000;
+            for (const auto& [ref, entry] : m_entries)
+                if (TESObjectREFR* copy = Find(ref); copy && IsActor(copy) && !IsDead(copy) &&
+                    Is3DLoaded(copy) && HealLimbs(copy))
+                {
+                    if (++m_limbsHealed <= 20)
+                        LOG_INFO("NPCs: our copy of %s (%08X) had a crippled limb here (not in the host's game); healed",
+                            Name(copy), ref);
+                }
+        }
         const auto& shared = coop.Npcs();
         TakeBackWhenClosed();
+        for (const auto& [ref, npc] : shared)
+            m_lastShared[ref] = now;
+        for (auto it = m_lastShared.begin(); it != m_lastShared.end();)
+            it = now - it->second > 60000 ? m_lastShared.erase(it) : std::next(it);
+        auto recently = [&](uint32_t ref) { return SharedRecently(ref, now); };
 
         for (auto it = m_made.begin(); it != m_made.end();)
         {
             uint32_t ref = it->first;
             ++it;
-            if (!shared.count(ref) && !InventoryBusy(Find(ref)))
+            TESObjectREFR* copy = Find(ref);
+            bool body = copy && IsActor(copy) && IsDead(copy) && Is3DLoaded(copy);
+            if (!shared.count(ref) && !recently(ref) && !InventoryBusy(copy) && !body &&
+                !CutRecently(copy, 3000))
                 Unmake(ref);
         }
         for (auto it = m_rerolled.begin(); it != m_rerolled.end();)
         {
-            if (shared.count(*it) || m_made.count(*it))
+            if (shared.count(*it) || m_made.count(*it) || recently(*it))
             {
                 ++it;
                 continue;
             }
             if (TESObjectREFR* own = LookupRef(*it))
-                SetEnabled(own, true);
+                Unstow(own);
             it = m_rerolled.erase(it);
         }
         auto stillHere = [&](uint32_t ref) {
@@ -602,7 +908,7 @@ namespace game
         {
             uint32_t ref = it->first;
             ++it;
-            if (!shared.count(ref))
+            if (!shared.count(ref) && !recently(ref))
             {
                 Release(ref);
                 m_nextHoldLook = 0;
@@ -616,6 +922,7 @@ namespace game
             it = shared.count(it->first) ? std::next(it) : m_switchedOff.erase(it);
 
         const float showDistance = ShowDistance();
+        int makesLeft = kMakesPerFrame;
         for (auto& [ref, npc] : shared)
         {
             coop::Pose pose;
@@ -626,15 +933,54 @@ namespace game
             bool here = sampled && pose.space == myPose.space &&
                 std::hypot(pose.x - myPose.x, pose.y - myPose.y) <= reach;
             bool made = OursIsMade(ref);
+            if (!here && !made && !npc.dead && !net::IsMadeWhilePlaying(ref) && coop::IsDue(now, m_nextAway[ref]))
+            {
+                coop::Pose hostAt, at;
+                TESObjectREFR* ours = LookupRef(ref);
+                if (npc.motion.Newest(hostAt) && hostAt.space != myPose.space && ours && IsActor(ours) &&
+                    ours != Player() && !standIns.IsStandIn(ours) && !IsDead(ours) && IsEnabled(ours) &&
+                    !IsTeammate(ours) && GetPose(ours, at) && at.space == myPose.space)
+                {
+                    m_nextAway[ref] = now + kAwayEveryMs;
+                    Release(ref);
+                    if (MoveIntoPlace(ours, hostAt))
+                        LOG_INFO("NPCs: %s (%08X) is in another place in the host's game (%08X); ours went there too",
+                            Name(ours), ref, hostAt.space);
+                    else
+                        LOG_WARN("NPCs: %s (%08X) is in another place in the host's game (%08X); ours couldn't be moved "
+                            "there", Name(ours), ref, hostAt.space);
+                }
+            }
             TESObjectREFR* actor = here ? Find(ref) : nullptr;
             if (actor && (!IsActor(actor) || actor == Player() || standIns.IsStandIn(actor)))
                 actor = nullptr;
-            if (actor && !made && coop::CompareRolls(npc.rolled, RolledAs(actor)) == coop::RollMatch::Different)
+            bool keepOwn = actor && IsPersistentRef(actor);
+            if (keepOwn && !made && coop::CompareRolls(npc.rolled, RolledAs(actor)) == coop::RollMatch::Different &&
+                m_keptOwnRoll.insert(ref).second)
+            {
+                uint32_t was = RolledAs(actor);
+                bool rerolled = !InCombat(actor) && RerollTo(actor, npc.rolled);
+                LOG_INFO("NPCs: %s (%08X) rolled %08X here but %08X in the host's game; it's persistent (its dialogue and "
+                    "scripts use it), so %s", Name(actor), ref, was, npc.rolled,
+                    rerolled ? "ours took the host's pick in place" : "ours is kept");
+                if (rerolled)
+                    continue;
+            }
+            bool rollSettling = false;
+            if (actor && !made && !keepOwn)
+            {
+                if (InCombat(actor))
+                    m_lastFight[ref] = now;
+                auto fought = m_lastFight.find(ref);
+                rollSettling = fought != m_lastFight.end() && now - fought->second < 5000;
+            }
+            if (actor && !made && !keepOwn && !rollSettling &&
+                coop::CompareRolls(npc.rolled, RolledAs(actor)) == coop::RollMatch::Different)
             {
                 LOG_INFO("NPCs: %s (%08X) is %08X here but %08X in the host's game (each game rolls its own); "
                     "switched ours off, making a copy of the host's", Name(actor), ref, RolledAs(actor), npc.rolled);
                 Release(ref);
-                SetEnabled(actor, false);
+                Stow(actor);
                 m_rerolled.insert(ref);
                 m_killed.erase(ref);
                 m_nextRevive.erase(ref);
@@ -650,8 +996,11 @@ namespace game
                     Unmake(ref);
                 continue;
             }
-            if (made && !actor && !npc.dead)
+            if (made && !actor && makesLeft > 0)
+            {
                 actor = Make(ref, npc, pose, now);
+                --makesLeft;
+            }
             auto it = m_entries.find(ref);
             if (!actor)
             {
@@ -733,6 +1082,7 @@ namespace game
                             "of %d)", Name(actor), ref, lifeBefore, kill.Tries(), coop::CopyKill::kMaxTries);
                     break;
                 case coop::CopyKill::Do::Kill:
+                    m_hostDead.insert(ref);
                     KillPlain(actor);
                     ++m_kills;
                     LOG_DEBUG("NPCs: %s (%08X) died on the host; killed our copy (life state %d -> %d; limbs gone there "
@@ -752,6 +1102,7 @@ namespace game
                 }
                 if (it != m_entries.end())
                     Release(ref);
+                m_bodies.MatchLimbs(coop, actor, ref, npc, now);
                 if (npc.pile && IsDead(actor) && !m_piled.count(ref))
                 {
                     MakePile(actor, npc.pile);
@@ -762,15 +1113,44 @@ namespace game
                 continue;
             }
             m_killed.erase(ref);
+            m_hostDead.erase(ref);
+            m_reKills.erase(ref);
             if (!IsDead(actor) && !IsKnockedOut(actor))
+            {
                 m_nextRevive.erase(ref);
+                m_reviveTries.erase(ref);
+            }
             if (IsDead(actor))
             {
                 auto due = m_nextRevive.find(ref);
                 if (due == m_nextRevive.end())
                     m_nextRevive[ref] = now + kReviveAfterMs;
-                else if (coop::IsDue(now, due->second) && !InventoryBusy(actor))
+                else if (coop::IsDue(now, due->second) && !InventoryBusy(actor) && m_made.count(ref) &&
+                    !CutRecently(actor, 3000))
                 {
+                    LOG_INFO("NPCs: our copy of %s (%08X) is dead but the host's is alive; making a new copy", Name(actor),
+                        ref);
+                    m_nextRevive.erase(ref);
+                    Unmake(ref);
+                }
+                else if (coop::IsDue(now, due->second) && !InventoryBusy(actor) && !IsPersistentRef(actor) &&
+                    m_reviveTries[ref] >= 3)
+                {
+                    LOG_INFO("NPCs: %s (%08X) stays dead here after %u tries (alive on the host); switched ours off, "
+                        "making a copy of the host's", Name(actor), ref, m_reviveTries[ref]);
+                    m_reviveTries.erase(ref);
+                    Release(ref);
+                    Stow(actor);
+                    m_rerolled.insert(ref);
+                    m_killed.erase(ref);
+                    m_nextRevive.erase(ref);
+                    m_switchedOff.erase(ref);
+                    m_localDeaths.erase(ref);
+                    m_piled.erase(ref);
+                }
+                else if (coop::IsDue(now, due->second) && !InventoryBusy(actor) && !AiThreadsRunning())
+                {
+                    ++m_reviveTries[ref];
                     LOG_INFO("NPCs: %s (%08X) is dead here but alive on the host (health %.0f / %.0f there); bringing "
                         "it back", Name(actor), ref, npc.health, npc.maxHealth);
                     m_nextRevive[ref] = now + kReviveEveryMs;
@@ -783,6 +1163,39 @@ namespace game
             }
             if (npc.down)
                 continue;
+            // knocked over on the host with no push heard (an explosion): fall too once the host's flag has been on a moment
+            if (npc.knocked)
+                m_hostFellAt.emplace(ref, now);
+            else
+                m_hostFellAt.erase(ref);
+            auto fell = m_hostFellAt.find(ref);
+            bool hostFell = fell != m_hostFellAt.end() && fell->second && now - fell->second >= kPushWaitMs;
+            if (hostFell)
+                fell->second = 0;
+            if (npc.knocked || KnockedState(actor) != 0)
+            {
+                if (hostFell && KnockedState(actor) == 0 && !m_knockedHere.count(ref) && !m_tippedHere.count(ref))
+                {
+                    KnockOver(actor);
+                    m_knockedHere.insert(ref);
+                    LOG_DEBUG("NPCs: %s (%08X) was knocked over on the host: ours too", Name(actor), ref);
+                }
+                else if (!npc.knocked && !m_knockedHere.count(ref) && m_tippedHere.insert(ref).second)
+                {
+                    // tipped over here first: the host's falls too
+                    coop.SendWorldCommand(net::WorldCommand{net::WorldCommandKind::KnockOver, ref, net::kPlayerTarget});
+                    LOG_DEBUG("NPCs: %s (%08X) was knocked over here: asked the host's to fall too", Name(actor), ref);
+                }
+                // down or getting up it moves by its own physics and animation: let go
+                if (it != m_entries.end() && !it->second.puppetPaused)
+                {
+                    it->second.puppet.Release(actor);
+                    it->second.puppetPaused = true;
+                }
+                continue;
+            }
+            m_knockedHere.erase(ref);
+            m_tippedHere.erase(ref);
             if (IsKnockedOut(actor))
             {
                 auto due = m_nextRevive.find(ref);
@@ -802,10 +1215,11 @@ namespace game
 
             if (it == m_entries.end())
             {
-                if (m_entries.size() >= coop::kMaxNpcs)
+                if (m_entries.size() >= coop::kMaxSharedNpcs)
                 {
                     if (!m_warnedFull)
-                        LOG_WARN("NPCs: copying %zu already; the rest are left to their own AI", coop::kMaxNpcs);
+                        LOG_WARN("NPCs: copying %zu already; the rest are left to their own AI",
+                            coop::kMaxSharedNpcs);
                     m_warnedFull = true;
                     continue;
                 }
@@ -813,11 +1227,24 @@ namespace game
                 char who[96];
                 snprintf(who, sizeof(who), "%s (%08X)", Name(actor), ref);
                 it->second.puppet.Start(who, kPuppetStatsEveryMs);
+                SetCopyBodyTurns(actor, true);
                 if (s_labSteps & 8)
                     SetCombatOff(actor, true);
                 LOG_DEBUG("NPCs: copying %s", who);
             }
             Entry& e = it->second;
+            if (coop::IsDue(now, e.nextCalmCheck))
+            {
+                e.nextCalmCheck = now + 1000;
+                if (!IsDead(actor) && CombatTarget(actor))
+                {
+                    StopFighting(actor);
+                    SetCombatOff(actor, true);
+                    if (e.calmed++ < 3)
+                        LOG_INFO("NPCs: our copy of %s (%08X) started a fight by itself; calmed (the host decides fights)",
+                            Name(actor), ref);
+                }
+            }
 
             coop::Pose current;
             if (!GetPose(actor, current) || current.space != pose.space ||
@@ -834,31 +1261,151 @@ namespace game
             }
             if (!Is3DLoaded(actor))
                 continue;
+            // seats and beds: the copy sits and gets up with the host's NPC, in the same seat and spot, through the game's
+            // own moves
+            net::NpcSeat host = coop.NpcSeatOf(ref);
+            SeatState mine = ReadSeat(actor);
+            bool hostDown = host.phase == net::NpcSeat::kSittingDown || host.phase == net::NpcSeat::kSeated;
+            bool sameSeat = hostDown && mine.seat == host.seat && mine.index == host.index;
+            SetCopySeat(actor, hostDown ? host.seat : 0, sameSeat);
+            // after its own exit, take over a moment later, past the exit's last poses
+            if (e.lastSeatPhase == net::NpcSeat::kGettingUp && !mine.phase)
+                e.upAt = now;
+            e.lastSeatPhase = mine.phase;
+            if (host.phase != net::NpcSeat::kNone)
+                e.hostSeatPhase = host.phase;   // how the host's NPC was last in its seat
+            else if (mine.phase != net::NpcSeat::kSeated)
+                e.hostSeatPhase = net::NpcSeat::kNone;
+            // sit down from the same spot a stream delay later (the game picks the entry by where the actor stands)
+            if (!hostDown || mine.phase == net::NpcSeat::kSeated)
+                e.sitDue = 0, e.sitStartedAt = 0, e.sitStraightIn = false;
+            else if (!mine.phase && !e.sitDue && !e.sitStartedAt)
+                e.sitDue = now + (host.phase == net::NpcSeat::kSittingDown ? npc.motion.DelayMs() : 0) + 1;
+            if (hostDown && !mine.phase && !InMenu() && coop::IsDue(now, e.nextSitTry))
+            {
+                if (e.sitStartedAt && now - e.sitStartedAt > kSitStartsMs)
+                {
+                    LOG_DEBUG("NPCs: %08X didn't start sitting down (animation action %d)", ref, AnimAction(actor));
+                    e.sitStartedAt = 0;
+                    e.sitStraightIn = true;
+                    e.sitDue = now;
+                }
+                else if (!e.sitStartedAt && e.sitDue && coop::IsDue(now, e.sitDue))
+                {
+                    // the host's NPC was seated before we came: seat ours straight in
+                    e.nextSitTry = now + kSeatRetryMs;
+                    bool instant = e.sitStraightIn;
+                    if (!instant)
+                        ResetAnimation(actor, 3);   // the host's NPC finished its idle before sitting: so does ours
+                    const char* why = "";
+                    e.sitDue = 0;
+                    if (SitLikeHost(actor, LookupRef(host.seat), host.index, instant, &why))
+                    {
+                        e.sitStartedAt = instant ? 0 : now;
+                        LOG_DEBUG("NPCs: %08X %s seat %08X (spot %u), as the host's NPC", ref,
+                            instant ? "put straight into" : "sits down in", host.seat, host.index);
+                    }
+                    else
+                        LOG_DEBUG("NPCs: %08X can't sit as the host's NPC (seat %08X, spot %u): %s", ref, host.seat,
+                            host.index, why);
+                }
+            }
+            if (hostDown && (e.sitStartedAt || mine.phase == net::NpcSeat::kSittingDown))
+                StepSit(actor);
+            // seated, only the seat's animation moves it
+            coop::Pose seated;
+            if (mine.phase != net::NpcSeat::kSeated || !GetPose(actor, seated))
+                e.seatHeld = false, e.seatedAt = 0;
+            else if (!e.seatedAt)
+                e.seatedAt = now;
+            else if (!e.seatHeld && now - e.seatedAt >= kSettledMs)   // past the entry's last turn
+                e.seatPose = seated, e.seatHeld = true;
+            else if (e.seatHeld && std::hypot(seated.x - e.seatPose.x, seated.y - e.seatPose.y) > 1.0f)
+            {
+                SetMovementFlags(actor, 0);
+                coop::Pose back = e.seatPose;
+                back.heading = seated.heading;   // where it sits, not how it faces
+                Move(actor, back);
+                ++m_seatPutBacks;
+            }
             if (coop::IsDue(now, e.nextSitCheck))
             {
                 e.nextSitCheck = now + kSitCheckEveryMs;
-                uint8_t flags;
-                int sitting;
-                Stance(actor, flags, sitting);
-                bool sittingDown = sitting == 1 || sitting == 2;
-                if (npc.sitting || sitting < 1 || sitting > 4)
-                    e.sittingSince = 0;
-                else if (!e.sittingSince && !sittingDown)
-                    e.sittingSince = now;
-                else if (sittingDown || now - e.sittingSince >= kStandAfterMs)
+                // seated straight in it may lack the seat's loop: get up and sit down again
+                if (sameSeat && mine.phase == net::NpcSeat::kSeated && FurnitureAnim(actor).empty())
                 {
-                    LOG_DEBUG("NPCs: %08X %s here but not on the host; moving it out of its seat", ref,
-                        sittingDown ? "sits down" : "sits");
-                    e.sittingSince = 0;
-                    BringToPlayer(actor);
-                    Move(actor, pose);
+                    if (!e.loopMissingSince)
+                        e.loopMissingSince = now;
+                    else if (now - e.loopMissingSince >= kSeatLoopMs && !e.sitStraightIn)
+                    {
+                        LOG_DEBUG("NPCs: %08X sits without its seat's loop; sits down again", ref);
+                        e.loopMissingSince = 0;
+                        GetOutOfSeatNow(actor);
+                        e.sitDue = now + 1;
+                        e.nextSitTry = now;
+                    }
+                }
+                else
+                    e.loopMissingSince = 0;
+                if (mine.phase == net::NpcSeat::kSeated && !sameSeat && coop::IsDue(now, e.nextGetUp))
+                {
+                    // a get-up that didn't take, or the host's NPC sprang up (alarmed): out at once
+                    bool sprang = !hostDown && e.hostSeatPhase == net::NpcSeat::kSeated;
+                    e.nextGetUp = now + kSeatRetryMs;
+                    if (e.getUpTried || sprang)
+                        GetOutOfSeatNow(actor);
+                    else
+                        GetUpLikeHost(actor);
                     ++m_stoodUp;
-                    continue;
+                    LOG_DEBUG("NPCs: %08X gets up%s, as the host's NPC %s", ref, e.getUpTried || sprang ? " at once" : "",
+                        hostDown ? "sits elsewhere" : "did");
+                    e.getUpTried = true;
+                }
+                if (mine.phase != net::NpcSeat::kSeated)
+                    e.getUpTried = false;
+                // an entry or exit that never finished while the host's NPC is up: out at once
+                if (!mine.phase || mine.phase == net::NpcSeat::kSeated || sameSeat)
+                    e.seatStuckSince = 0;
+                else if (!e.seatStuckSince)
+                    e.seatStuckSince = now;
+                else if (now - e.seatStuckSince >= kSeatStuckMs)
+                {
+                    LOG_DEBUG("NPCs: %08X stuck %s; out of the seat at once", ref,
+                        mine.phase == net::NpcSeat::kGettingUp ? "getting up" : "sitting down");
+                    e.seatStuckSince = 0;
+                    ReleaseSeat(actor);
+                    ResetAnimation(actor, 3);
+                    Move(actor, pose);
                 }
             }
-            e.puppet.Update(actor, pose, now);
+            // ours move it only out of seats, and not right after its exit
+            if (!mine.phase && !e.sitStartedAt && static_cast<int32_t>(now - e.upAt) >= static_cast<int32_t>(kAfterExitMs))
+            {
+                if (e.puppetPaused)
+                    e.puppet.EaseTurns(now + kEaseTurnsMs, now);
+                e.puppet.Update(actor, pose, now);
+                e.puppetPaused = false;
+            }
+            else if (!e.puppetPaused)
+            {
+                // let go of the walk or turn ours held
+                e.puppet.Release(actor);
+                e.puppetPaused = true;
+            }
 
-            if (npc.health != e.hostHealth)
+            bool off = !IsDead(actor) && std::fabs(npc.health - Health(actor)) >= 1.0f;
+            if (!off)
+                e.driftSince = 0;
+            else if (!e.driftSince)
+                e.driftSince = now;
+            bool drifted = off && now - e.driftSince >= 1000 && coop::IsDue(now, e.nextHealthFix);
+            if (drifted)
+            {
+                e.nextHealthFix = now + 500;
+                LOG_DEBUG("NPCs: %08X has %.0f health here, %.0f in the host's game: matched", ref, Health(actor),
+                    npc.health);
+            }
+            if (npc.health != e.hostHealth || drifted)
             {
                 float max = MaxHealth(actor);
                 if (std::fabs(max - npc.maxHealth) > 0.5f)
@@ -944,11 +1491,25 @@ namespace game
                     LOG_DEBUG("NPCs: %08X now holds %08X", ref, npc.weapon);
                 }
             }
+            if (e.idle && std::hypot(pose.x - myPose.x, pose.y - myPose.y) > kIdleNearUs * 1.5f)
+                e.idle = 0;
             if (npc.idle != e.idle)
             {
-                e.idle = npc.idle;
-                if (npc.idle && !(pose.flags & coop::Pose::kWeaponOut) && PlayIdle(actor, npc.idle))
+                // near copies only: a far copy's cell unloading mid-load crashes in Animation_SpecialIdleFree
+                if (!npc.idle)
                 {
+                    // the host's ended: ours too, whichever part of it plays; in a seat only that idle (getting up is one too)
+                    uint32_t playing = PlayingIdle(actor);
+                    if (e.idle && playing && (playing == e.idle || (!mine.phase && !hostDown)))
+                        ResetAnimation(actor, 3);
+                    e.idle = 0;
+                }
+                // both seated or both up
+                else if (!(pose.flags & coop::Pose::kWeaponOut) &&
+                    (mine.phase == net::NpcSeat::kSeated ? host.phase == net::NpcSeat::kSeated : !mine.phase && !hostDown) &&
+                    std::hypot(pose.x - myPose.x, pose.y - myPose.y) < kIdleNearUs && PlayIdle(actor, npc.idle))
+                {
+                    e.idle = npc.idle;
                     ++m_idles;
                     LOG_DEBUG("NPCs: %08X plays idle %08X", ref, npc.idle);
                 }
@@ -965,7 +1526,7 @@ namespace game
             if (m == m_made.end() || !m->second.loadedAt || GetTickCount() - m->second.loadedAt < kSettleMs)
                 actor = nullptr;
         }
-        if (!actor || !IsActor(actor) || IsDead(actor) || !Is3DLoaded(actor))
+        if (!actor || !IsActor(actor) || IsDead(actor) || !Is3DLoaded(actor) || InLoadingScreen())
         {
             ++m_attacksNotShown;
             return;
@@ -1008,6 +1569,8 @@ namespace game
             return;
         if (TESObjectREFR* actor = Find(ref); actor && IsActor(actor))
         {
+            SetCopyBodyTurns(actor, false);
+            SetCopySeat(actor, 0, false);
             it->second.puppet.Release(actor);
             SetAlert(actor, false);
             SetCombatOff(actor, false);
@@ -1045,6 +1608,10 @@ namespace game
         if (m_made.count(ref))
         {
             LOG_INFO("NPCs: our copy of %08X is gone; making another", ref);
+            if (TESObjectREFR* old = LookupRef(m_made[ref].localId); old && IsActor(old))
+            {
+                Park(old, m_made[ref].from);
+            }
             m_made.erase(ref);
             m_entries.erase(ref);
         }
@@ -1055,7 +1622,10 @@ namespace game
         TESObjectREFR* actor = TakeParked(from);
         bool reused = actor != nullptr;
         if (!actor)
+        {
             actor = PlaceActor(from);
+            SetPersistent(actor, true);
+        }
         if (!actor)
         {
             LOG_WARN("NPCs: couldn't make a copy of the host's %08X from %08X (not an NPC or creature here: mods "
@@ -1077,7 +1647,11 @@ namespace game
     void Npcs::TakeBackGifts(TESObjectREFR* actor, TakeBack& gifts)
     {
         if (gifts.weapon)
+        {
             RemoveItem(actor, gifts.weapon);
+            if (IsDead(actor))
+                LOG_DEBUG("NPCs: %08X's body: its own weapon is left to the fill from the host's body", RefId(actor));
+        }
         int32_t rounds = 0;
         for (const auto& [ammo, count] : gifts.rounds.TakeBack(
                  [&](uint32_t id) { TESForm* f = LookupForm(id); return f ? ItemCount(actor, f) : 0; }))
@@ -1140,6 +1714,12 @@ namespace game
         return actor;
     }
 
+    bool Npcs::HostShares(const coop::Coop& coop, uint32_t ourRef) const
+    {
+        uint32_t hostRef = HostRefOf(ourRef);
+        return hostRef && coop.Npcs().count(hostRef) != 0;
+    }
+
     uint32_t Npcs::HostRefOf(uint32_t ourRef) const
     {
         if (!net::IsMadeWhilePlaying(ourRef))
@@ -1158,29 +1738,88 @@ namespace game
         return ids;
     }
 
+    void Npcs::Stow(TESObjectREFR* actor)
+    {
+        if (!actor)
+            return;
+        coop::Pose at;
+        bool known = GetPose(actor, at);
+        StopFighting(actor);
+        SetEnabled(actor, false);
+        if (known)
+        {
+            m_stowed[RefId(actor)] = at;
+            PlaceAt(actor, at.x, at.y, at.z - 30000.0f);
+        }
+    }
+
+    void Npcs::Unstow(TESObjectREFR* actor)
+    {
+        if (!actor)
+            return;
+        if (auto it = m_stowed.find(RefId(actor)); it != m_stowed.end())
+        {
+            PlaceAt(actor, it->second.x, it->second.y, it->second.z);
+            m_stowed.erase(it);
+        }
+        SetEnabled(actor, true);
+    }
+
+    void Npcs::ShowHiddenUnshared()
+    {
+        for (uint32_t ref : m_hiddenUnshared)
+            if (TESObjectREFR* a = LookupRef(ref))
+                Unstow(a);
+        m_hiddenUnshared.clear();
+        m_aloneSince.clear();
+    }
+
     void Npcs::ReleaseAll()
     {
         ReleaseHolds();
+        ShowHiddenUnshared();
         while (!m_made.empty())
             Unmake(m_made.begin()->first);
         while (!m_entries.empty())
             Release(m_entries.begin()->first);
         for (uint32_t ref : m_rerolled)
             if (TESObjectREFR* own = LookupRef(ref))
-                SetEnabled(own, true);
+                Unstow(own);
         m_rerolled.clear();
+        m_nextAway.clear();
+        m_reviveTries.clear();
+        m_hostDead.clear();
+        m_reKills.clear();
         m_killed.clear();
         m_nextRevive.clear();
         m_switchedOff.clear();
+        m_keptOwnRoll.clear();
+        ResetCopyTurns();
+    }
+
+    bool Npcs::SharedRecently(uint32_t ref, uint32_t now) const
+    {
+        auto it = m_lastShared.find(ref);
+        return it != m_lastShared.end() && now - it->second < kShareGraceMs;
     }
 
     void Npcs::Forget()
     {
+        m_strayLookAt = GetTickCount() + 3000;
+        m_lastFight.clear();
+        m_stowed.clear();
+        m_hiddenUnshared.clear();
+        m_aloneSince.clear();
+        m_lastShared.clear();
         m_holds.ReleaseAll();
         m_heldActors.clear();
         m_entries.clear();
         m_made.clear();
         m_rerolled.clear();
+        m_nextAway.clear();
+        m_reviveTries.clear();
+        m_hostDead.clear();
+        m_reKills.clear();
         m_killed.clear();
         m_nextRevive.clear();
         m_switchedOff.clear();
@@ -1189,6 +1828,10 @@ namespace game
         for (auto it = m_piled.begin(); it != m_piled.end();)
             it = net::IsMadeWhilePlaying(*it) ? m_piled.erase(it) : std::next(it);
         m_watched.clear();
+        m_bodies.Forget();
+        m_talkHeld.clear();
+        m_keptOwnRoll.clear();
+        ResetCopyTurns();
     }
 
     void Npcs::LogStats(uint32_t now, size_t shared)
@@ -1208,6 +1851,12 @@ namespace game
                 "%.2f ms a frame on average", m_entries.size(), shared, m_brought, m_attacksShown, m_attacksNotShown,
                 m_reloadsShown, m_kills, m_healthSets, m_idles, m_weapons, m_stoodUp, m_deadHere,
                 m_updates ? m_updateMs / m_updates : 0.0);
+        uint32_t sitsRefused, getUpsRefused;
+        SeatCounts(sitsRefused, getUpsRefused);
+        if (!first && (sitsRefused || getUpsRefused || m_seatPutBacks))
+            LOG_INFO("NPCs: in 30 s, %u copies kept from sitting where the host's NPC doesn't, %u kept from "
+                "getting up while it sits, %u put back in their seat", sitsRefused, getUpsRefused, m_seatPutBacks);
+        m_seatPutBacks = 0;
         if (!first && (m_madeCount || m_unmadeCount || !m_made.empty()))
             LOG_INFO("NPCs: %zu copies we made of ones the host's game made while playing or rolled differently "
                 "(%zu of ours switched off for that); made %u, parked %u, dressed %u times (in 30 s); %zu parked now, "

@@ -161,6 +161,32 @@ namespace game
 
     uint32_t FarInteriorsChanged() { return g_oursChanged; }
 
+    // the game steps only the havok world our player is in: step one we attach for a friend too, once a frame
+    // (bhkWorld StepSimulation 0x00C6AE70 reads the frame time itself and does nothing while paused)
+    void StepFarInteriors()
+    {
+        if (g_ours.empty())
+            return;
+        auto havokOf = [](void* cell) {
+            return reinterpret_cast<void*(__thiscall*)(void*)>(layout::kCellHavokWorld)(cell);
+        };
+        TESObjectREFR* player = Player();
+        void* mine = player && player->parentCell ? havokOf(player->parentCell) : nullptr;
+        void* outdoor = reinterpret_cast<void*(__cdecl*)()>(layout::kOutdoorHavokWorld)();
+        static uint32_t s_steps = 0;
+        for (void* cell : g_ours)
+        {
+            if (StateOf(cell) != 6)
+                continue;
+            void* world = havokOf(cell);
+            if (!world || world == mine || world == outdoor)
+                continue;
+            reinterpret_cast<bool(__thiscall*)(void*)>(layout::kHavokStepSimulation)(world);
+            if (s_steps++ == 0)
+                LOG_INFO("Far interiors: their havok worlds step with ours (%08X first)", static_cast<TESForm*>(cell)->refID);
+        }
+    }
+
     bool IsInteriorPlace(uint32_t space) { return space && InteriorCell(space) != nullptr; }
 
     bool IsFarInterior(uint32_t space)
@@ -289,8 +315,60 @@ namespace game
             std::to_string(g_footstepsSkipped.load()) + (g_footstepNext ? "" : " (not hooked)");
     }
 
+    namespace
+    {
+        // Projectile RunTargetPick (0x009C03F0, the projectile at [ebp-18h]) tests against our player's cell's havok
+        // world (0x009C0B44): use the projectile's own cell
+        constexpr uintptr_t kPickCellCall = 0x009C0B4A;
+        constexpr uintptr_t kRefParentCell = 0x008D6F30;
+        uintptr_t g_pickCellNext = 0;
+        std::atomic<uint32_t> g_ownCellShots{0};
+
+        TESObjectCELL* __fastcall ProjectilePickCell(TESObjectREFR* projectile)
+        {
+            using CellFn = TESObjectCELL*(__thiscall*)(TESObjectREFR*);
+            auto cellOf = reinterpret_cast<CellFn>(g_pickCellNext);
+            TESObjectREFR* player = Player();
+            TESObjectCELL* cell = projectile ? cellOf(projectile) : nullptr;
+            TESObjectCELL* ours = player ? cellOf(player) : nullptr;
+            if (!cell || cell == ours || !reinterpret_cast<void*(__thiscall*)(void*)>(layout::kCellHavokWorld)(cell))
+                return ours;
+            if (g_ownCellShots++ == 0)
+                LOG_INFO("Far interiors: a shot in %08X is tested in its own place's havok world (not ours)", cell->refID);
+            return cell;
+        }
+
+        __declspec(naked) void ProjectilePickCellStub()
+        {
+            __asm {
+                mov ecx, dword ptr [ebp - 0x18]
+                jmp ProjectilePickCell
+            }
+        }
+    }
+
+    bool InstallProjectilePickFix()
+    {
+        if (g_pickCellNext)
+            return true;
+        const uint8_t* at = reinterpret_cast<const uint8_t*>(kPickCellCall);
+        const uint8_t loadPlayer[6] = {0x8B, 0x0D, 0x3C, 0xEA, 0x1D, 0x01};
+        if (std::memcmp(at - 6, loadPlayer, 6) != 0 || at[0] != 0xE8)
+        {
+            LOG_WARN("Far interiors: a shot's pick isn't as expected at %08X; shots in a place we run for a friend hit "
+                "nothing", static_cast<unsigned>(kPickCellCall));
+            return false;
+        }
+        g_pickCellNext = HookCall(kPickCellCall, reinterpret_cast<const void*>(&ProjectilePickCellStub));
+        if (g_pickCellNext != kRefParentCell)
+            LOG_INFO("Far interiors: another plugin hooks a shot's pick cell too (%08X); ours passes on to it",
+                static_cast<unsigned>(g_pickCellNext));
+        return g_pickCellNext != 0;
+    }
+
     bool InstallFarInteriorGuard()
     {
+        InstallProjectilePickFix();
         if (!g_footstepNext)
         {
             g_footstepNext = HookCall(addr::kFootstepEffectCall, reinterpret_cast<const void*>(&FootstepHook));

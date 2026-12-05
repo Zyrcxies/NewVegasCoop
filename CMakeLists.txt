@@ -65,6 +65,13 @@ add_library(NVCoop SHARED
     src/crash.cpp
     src/dll_blocker.cpp
     src/dev/second_copy.cpp
+    src/game/ragdoll.cpp
+    src/game/body_sync.cpp
+    src/game/notes.cpp
+    src/game/markers.cpp
+    src/game/path_avoid_fix.cpp
+    src/game/havok_clip_fix.cpp
+    src/game/trade.cpp
     src/dev/dump_game.cpp
     src/dev/commands.cpp
     src/dev/reg_watch.cpp
@@ -88,6 +95,7 @@ add_library(NVCoop SHARED
     src/game/far_cells.cpp
     src/game/far_interior.cpp
     src/game/doors.cpp
+    src/game/quest_items.cpp
     src/game/objects.cpp
     src/game/terminals.cpp
     src/game/activations.cpp

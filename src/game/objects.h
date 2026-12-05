@@ -6,9 +6,13 @@
 #include "coop/objects.h"
 
 #include <cstdint>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
+
+class TESObjectREFR;
+namespace game { class StandIns; }
 
 namespace game
 {
@@ -17,13 +21,16 @@ namespace game
     public:
         void Update(coop::Coop& coop, uint32_t now);
         void Forget();
+        void UseStandIns(const StandIns* standIns) { m_standIns = standIns; }
 
     private:
+        const StandIns* m_standIns = nullptr;
         void Host(coop::Coop& coop, uint32_t now);
         void Friend(coop::Coop& coop, uint32_t now);
         bool Ours(coop::Coop& coop, uint32_t ref);
         void ListDestructibles(coop::Coop& coop, uint32_t now);
         std::vector<uint32_t> m_destructibles;
+        std::set<uint8_t> m_worldSentTo;
         const void* m_cell = nullptr;
         uint32_t m_nextList = 0, m_nextHealthLook = 0;
         coop::HostObjects m_host;

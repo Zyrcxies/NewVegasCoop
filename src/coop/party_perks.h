@@ -14,8 +14,9 @@ namespace coop
         kFortuneFinder = 2,
         kThemsGoodEatin = 4,
         kCertifiedTech = 8,
+        kAnimalFriend = 16,
     };
-    constexpr uint8_t kPartyPerksAll = kScrounger | kFortuneFinder | kThemsGoodEatin | kCertifiedTech;
+    constexpr uint8_t kPartyPerksAll = kScrounger | kFortuneFinder | kThemsGoodEatin | kCertifiedTech | kAnimalFriend;
 
     struct PartyPerkInfo
     {
@@ -29,6 +30,7 @@ namespace coop
         {kFortuneFinder, "FalloutNV.esm", 0x031DE3, "Fortune Finder"},
         {kThemsGoodEatin, "OldWorldBlues.esm", 0x0098C9, "Them's Good Eatin'"},
         {kCertifiedTech, "LonesomeRoad.esm", 0x00A6DE, "Certified Tech"},
+        {kAnimalFriend, "FalloutNV.esm", 0x031DB5, "Animal Friend"},
     };
 
     inline uint8_t KillLoot(uint8_t party, uint8_t hostOwn, bool hostCredited, bool robot)

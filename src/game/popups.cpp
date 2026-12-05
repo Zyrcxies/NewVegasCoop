@@ -41,7 +41,7 @@ namespace game
 {
     namespace
     {
-        constexpr int kQuestions = 16;
+        constexpr int kQuestions = 20;
         struct Question
         {
             bool open = false;

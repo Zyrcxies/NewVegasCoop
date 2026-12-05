@@ -31,5 +31,19 @@ namespace game
         bool m_keeping = false, m_sendingQuestCommands = false;
         coop::QuestCommandGate m_questGate;
         uint32_t m_used = 0, m_replayed = 0, m_refused = 0, m_questRun = 0, m_nextLog = 0;
+        struct WatchedVars
+        {
+            uint32_t until = 0;
+            std::vector<std::pair<uint32_t, uint64_t>> last;
+        };
+        std::map<uint32_t, WatchedVars> m_watchedVars;
+        uint32_t m_nextVarsLook = 0, m_varsSent = 0;
+        std::map<uint8_t, uint32_t> m_friendSpace;
+        std::map<uint32_t, std::vector<std::pair<uint32_t, uint64_t>>> m_npcVars;
+        std::vector<TESObjectREFR*> m_npcs;
+        uint32_t m_nextNpcVars = 0, m_npcVarsJoins = 0;
+        void ShareNpcVars(uint32_t now);
+        std::map<uint32_t, uint32_t> m_cellVarsAt;
+        void WatchVars(uint32_t ref, uint32_t now);
     };
 }

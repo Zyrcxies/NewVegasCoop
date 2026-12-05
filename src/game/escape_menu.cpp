@@ -18,11 +18,15 @@ namespace game
         MenuModeFn g_before[kCalls] = {};
         bool g_live = false;
 
+        bool MessageBoxUp() { return *reinterpret_cast<void* const*>(addr::kMessageMenu) != nullptr; }
+        // and the level up screen
+        bool LevelUpUp() { return *reinterpret_cast<void* const*>(addr::kLevelUpMenu) != nullptr; }
+
         template <int I>
         bool __cdecl InMenuMode()
         {
             bool paused = g_before[I]();
-            if (paused && g_live && reinterpret_cast<MenuModeFn>(addr::kPauseMenuUp)())
+            if (paused && g_live && (reinterpret_cast<MenuModeFn>(addr::kPauseMenuUp)() || MessageBoxUp() || LevelUpUp()))
                 return false;
             return paused;
         }
@@ -59,7 +63,7 @@ namespace game
             ++taken;
         }
         LOG_INFO("Escape menu: %d of %d checks taken over (%d already Real Time Menus'), so co-op keeps the world "
-            "running there", taken, kCalls, ours);
+            "running there and under message boxes and the level up screen", taken, kCalls, ours);
     }
 
     void EscapeMenuLive(bool live)

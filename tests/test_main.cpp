@@ -364,7 +364,7 @@ TEST(smoother_blends_where_they_look)
     s.Add(0, coop::Pose{1, 0, 0, 0, 0, 0, 0, 0.2f}, 1000);
     s.Add(100, coop::Pose{1, 0, 0, 0, 0, 0, 0, 0.6f}, 1100);
     coop::Pose out;
-    CHECK(s.Sample(1050 + coop::Smoother::kDelayMs, out) && out.pitch > 0.2f && out.pitch < 0.6f);
+    CHECK(s.Sample(1050 + s.DelayMs(), out) && out.pitch > 0.2f && out.pitch < 0.6f);
     CHECK(s.Sample(5000, out) && out.pitch == 0.6f);
 }
 
@@ -379,11 +379,20 @@ TEST(movement_flags_keep_jumping)
 
 TEST(unknown_player_flags_are_rejected)
 {
-    Bytes b = Encode(PlayerState{1, 0, 0, 0, 0, 0, 0, 0x80});
+    Bytes b = Encode(PlayerState{1, 0, 0, 0, 0, 0, 0, 0x10});
     Reader r(b);
     MsgType type;
     PlayerState out;
     CHECK(r.Type(type) && !Decode(r, out));
+}
+
+TEST(third_person_flag_reaches_friends)
+{
+    Bytes b = Encode(PlayerState{1, 0, 0, 0, 0, 0, 0, coop::Pose::kThirdPerson | coop::Pose::kWeaponOut});
+    Reader r(b);
+    MsgType type;
+    PlayerState out;
+    CHECK(r.Type(type) && Decode(r, out) && out.flags == (coop::Pose::kThirdPerson | coop::Pose::kWeaponOut));
 }
 
 TEST(smoother_keeps_flags)
@@ -392,7 +401,7 @@ TEST(smoother_keeps_flags)
     coop::Pose p;
     s.Add(0, {7, 0, 0, 0, 0, coop::Pose::kWeaponOut, 0x201}, 1000);
     s.Add(100, {7, 100, 0, 0, 0, 0}, 1100);
-    CHECK(s.Sample(1050 + coop::Smoother::kDelayMs, p) && p.flags == coop::Pose::kWeaponOut && p.moves == 0x201);
+    CHECK(s.Sample(1050 + s.DelayMs(), p) && p.flags == coop::Pose::kWeaponOut && p.moves == 0x201);
     CHECK(s.Sample(5000, p) && p.flags == 0);
 }
 
@@ -415,7 +424,7 @@ TEST(smoother_blends_between_updates)
     CHECK(!s.Sample(0, p));
     s.Add(0, {7, 0, 0, 0, 0}, 1000);
     s.Add(100, {7, 100, 0, 0, 0}, 1100);
-    CHECK(s.Sample(1050 + coop::Smoother::kDelayMs, p) && p.x == 50 && p.space == 7);
+    CHECK(s.Sample(1050 + s.DelayMs(), p) && p.x == 50 && p.space == 7);
     CHECK(s.Sample(5000, p) && p.x == 100);
     CHECK(s.Sample(0, p) && p.x == 0);
 }
@@ -427,8 +436,64 @@ TEST(smoother_ignores_old_updates_and_jumps_between_places)
     s.Add(100, {1, 0, 0, 0, 0}, 100);
     s.Add(50, {1, 999, 0, 0, 0}, 110);
     s.Add(200, {2, 100, 0, 0, 0}, 200);
-    CHECK(s.Sample(150 + coop::Smoother::kDelayMs, p) && p.x == 0 && p.space == 1);
-    CHECK(s.Sample(200 + coop::Smoother::kDelayMs, p) && p.x == 100 && p.space == 2);
+    CHECK(s.Sample(150 + s.DelayMs(), p) && p.x == 0 && p.space == 1);
+    CHECK(s.Sample(200 + s.DelayMs(), p) && p.x == 100 && p.space == 2);
+}
+
+TEST(smoother_buffer_grows_with_jitter_and_shrinks_slowly)
+{
+    coop::Smoother s;
+    uint32_t local = 1000;
+    for (uint32_t i = 0; i < 40; ++i)
+        s.Add(i * 50, {1, static_cast<float>(i), 0, 0, 0}, local + i * 50 + ((i % 3) ? 60 : 0));
+    uint32_t jittery = s.DelayMs();
+    CHECK(jittery > 100 && jittery <= coop::Smoother::kMaxDelayMs);
+    for (uint32_t i = 40; i < 60; ++i)
+        s.Add(i * 50, {1, static_cast<float>(i), 0, 0, 0}, local + i * 50);
+    CHECK(s.DelayMs() < jittery && s.DelayMs() + 25 >= jittery);
+}
+
+TEST(shared_globals_are_the_game_files_story_ones)
+{
+    std::vector<std::string> order = {"FalloutNV.esm", "DeadMoney.esm", "SomeMod.esp"};
+    CHECK(coop::IsSharedGlobal(0x00123456, "VStoryEventBoomers", false, order));
+    CHECK(coop::IsSharedGlobal(0x01001234, "NVDLC01Act1XP", false, order));
+    CHECK(!coop::IsSharedGlobal(0x00000038, "GameHour", false, order));
+    CHECK(!coop::IsSharedGlobal(0x00123457, "ScroungerOdds", false, order));
+    CHECK(!coop::IsSharedGlobal(0x00123458, "SomeConstant", true, order));
+    CHECK(!coop::IsSharedGlobal(0x02001234, "MCMWidth", false, order));
+    net::GlobalStates m;
+    m.values = {{0x00123456, 2.0f}, {0x01001234, 0.5f}};
+    net::Bytes b = net::Encode(m);
+    net::Reader r(b);
+    uint8_t type = 0;
+    net::GlobalStates back;
+    CHECK(r.U8(type) && type == static_cast<uint8_t>(net::MsgType::GlobalStates) && net::Decode(r, back) &&
+        back.values == m.values);
+}
+
+TEST(smoother_stop_sent_twice_never_runs_past)
+{
+    coop::Smoother s;
+    coop::Pose p;
+    for (uint32_t i = 0; i <= 10; ++i)
+        s.Add(i * 50, {1, static_cast<float>(i * 10), 0, 0, 0}, 1000 + i * 50);
+    s.Add(550, {1, 100, 0, 0, 0}, 1550);
+    float most = 0;
+    for (uint32_t t = 1500; t < 2600; t += 10)
+        if (s.Sample(t, p))
+            most = p.x > most ? p.x : most;
+    CHECK(most <= 100.5f);
+}
+
+TEST(smoother_keeps_moving_briefly_when_updates_are_late)
+{
+    coop::Smoother s;
+    coop::Pose p;
+    s.Add(0, {1, 0, 0, 0, 0}, 1000);
+    s.Add(50, {1, 10, 0, 0, 0}, 1050);
+    CHECK(s.Sample(1050 + s.DelayMs() + 100, p) && p.x > 25 && p.x < 35);
+    CHECK(s.Sample(1050 + s.DelayMs() + 5000, p) && p.x == 10);
 }
 
 TEST(smoother_turns_the_short_way)
@@ -437,7 +502,7 @@ TEST(smoother_turns_the_short_way)
     coop::Pose p;
     s.Add(0, {0, 0, 0, 0, 6.2f}, 0);
     s.Add(100, {0, 0, 0, 0, 0.2f}, 100);
-    CHECK(s.Sample(50 + coop::Smoother::kDelayMs, p) && (p.heading > 6.2f || p.heading < 0.2f));
+    CHECK(s.Sample(50 + s.DelayMs(), p) && (p.heading > 6.2f || p.heading < 0.2f));
 }
 
 TEST(gear_round_trip_and_limits)
@@ -1012,7 +1077,7 @@ TEST(npc_states_round_trip_and_checks)
     twice.npcs[1].ref = twice.npcs[0].ref;
     CHECK(!decodes(twice, out));
     NpcStates odd = in;
-    odd.npcs[0].flags = 0x10;
+    odd.npcs[0].flags = 0x08;
     CHECK(!decodes(odd, out));
     for (int i = 0; i < 5; ++i)
     {
@@ -1085,11 +1150,12 @@ TEST(friends_see_the_hosts_npcs_and_forget_the_ones_it_stops_sharing)
     CHECK(a.Join("127.0.0.1", kTestPort, "A"));
     CHECK(RunUntil({&host, &a}, [&] { return a.GetFriendState() == coop::FriendState::Joined; }));
     std::vector<NpcState> npcs;
-    for (uint32_t i = 0; i < coop::kMaxNpcs + 3; ++i)
+    for (uint32_t i = 0; i < coop::kMaxSharedNpcs + 3; ++i)
         npcs.push_back({0x5000 + i, static_cast<float>(i), 0, 0, 0, 0, 0, 10, 10, 0});
     host.SetNpcs(0x777, npcs);
-    CHECK(RunUntil({&host, &a}, [&] { return a.Npcs().size() == coop::kMaxNpcs; }));
-    CHECK(a.Npcs().count(0x5000) && !a.Npcs().count(0x5000 + coop::kMaxNpcs));
+    CHECK(RunUntil({&host, &a}, [&] { return a.Npcs().size() == coop::kMaxSharedNpcs; }));
+    CHECK(a.Npcs().count(0x5000) && a.Npcs().count(0x5000 + coop::kMaxNpcs) &&
+        !a.Npcs().count(0x5000 + coop::kMaxSharedNpcs));
     coop::Pose p;
     CHECK(a.Npcs().at(0x5001).motion.Sample(GetTickCount() + 1000, p) && p.space == 0x777 && p.x == 1);
 
@@ -1239,6 +1305,88 @@ TEST(attack_up_and_down_versions_only_with_the_weapon_layer_playing)
     already.levelFills = false;
     already.layer = true;
     CHECK(already.Attack() == 0 && already.played == std::vector<int>({0, 1, 2}));
+}
+
+TEST(npc_push_and_player_idle_round_trip)
+{
+    {
+        NpcPush out;
+        Bytes b = Encode(NpcPush{0xFED1F, 13383.5f, 15667.0f, 9944.8f, 36.0f});
+        Reader r(b);
+        MsgType t;
+        CHECK(r.Type(t) && t == MsgType::NpcPush && Decode(r, out) && out.ref == 0xFED1F && out.x == 13383.5f &&
+            out.force == 36.0f);
+        Bytes bad = Encode(NpcPush{0xFED1F, 0, 0, 0, -1.0f});
+        Reader r2(bad);
+        CHECK(r2.Type(t) && !Decode(r2, out));
+    }
+    {
+        PlayerIdle out;
+        Bytes b = Encode(PlayerIdle{2, 0x71EE3});
+        Reader r(b);
+        MsgType t;
+        CHECK(r.Type(t) && t == MsgType::PlayerIdle && Decode(r, out) && out.playerId == 2 && out.idle == 0x71EE3);
+        Bytes made = Encode(PlayerIdle{2, 0xFF000801});   // made while playing: no such idle in the other game
+        Reader r2(made);
+        CHECK(r2.Type(t) && !Decode(r2, out));
+    }
+}
+
+TEST(world_command_set_scale_round_trip)
+{
+    WorldCommand out;
+    Bytes b = Encode(WorldCommand{WorldCommandKind::SetScale, 0x1650BB, 0x1650BB, 2500, 0});
+    Reader r(b);
+    MsgType t;
+    CHECK(r.Type(t) && t == MsgType::WorldCommand && Decode(r, out) && out.kind == WorldCommandKind::SetScale &&
+        out.a == 0x1650BB && out.c == 2500);
+    CHECK(net::HostPassesOn(WorldCommandKind::SetScale) && net::FriendMaySend(WorldCommandKind::SetScale));
+    Bytes past = Encode(WorldCommand{static_cast<WorldCommandKind>(18), 0x1650BB, 0x1650BB, 0, 0});
+    Reader r2(past);
+    CHECK(r2.Type(t) && !Decode(r2, out));
+}
+
+TEST(place_run_and_friend_var_write_round_trip)
+{
+    {
+        PlaceRun out;
+        Bytes b = Encode(PlaceRun{true});
+        Reader r(b);
+        MsgType t;
+        CHECK(r.Type(t) && t == MsgType::PlaceRun && Decode(r, out) && out.runs);
+    }
+    {
+        FriendVarWrite out;
+        Bytes b = Encode(FriendVarWrite{0x144122, 4, 1.0f});
+        Reader r(b);
+        MsgType t;
+        CHECK(r.Type(t) && t == MsgType::FriendVarWrite && Decode(r, out) && out.form == 0x144122 && out.var == 4 &&
+            out.value == 1.0f);
+        Bytes global = Encode(FriendVarWrite{0x15A2C, FriendVarWrite::kGlobalVar, 3.5f});
+        Reader r2(global);
+        CHECK(r2.Type(t) && Decode(r2, out) && out.var == FriendVarWrite::kGlobalVar && out.value == 3.5f);
+        Bytes made = Encode(FriendVarWrite{0xFF000801, 1, 1.0f});   // made while playing: not the host's form
+        Reader r3(made);
+        CHECK(r3.Type(t) && !Decode(r3, out));
+    }
+}
+
+TEST(npc_seat_round_trip_and_checks)
+{
+    auto decodes = [](const NpcSeat& in, NpcSeat& out) {
+        Bytes b = Encode(in);
+        Reader r(b);
+        MsgType t;
+        return r.Type(t) && t == MsgType::NpcSeat && Decode(r, out);
+    };
+    NpcSeat out;
+    CHECK(decodes(NpcSeat{0x133047, 0xF5E6F, 2, NpcSeat::kSittingDown}, out) && out.ref == 0x133047 &&
+        out.seat == 0xF5E6F && out.index == 2 && out.phase == NpcSeat::kSittingDown);
+    CHECK(decodes(NpcSeat{0x133047}, out) && !out.seat && out.phase == NpcSeat::kNone);
+    CHECK(!decodes(NpcSeat{0x133047, 0xF5E6F, 2, NpcSeat::kNone}, out));      // a seat needs a phase
+    CHECK(!decodes(NpcSeat{0x133047, 0, 2, NpcSeat::kSeated}, out));          // and a phase a seat
+    CHECK(!decodes(NpcSeat{0x133047, 0xF5E6F, 2, NpcSeat::kGettingUp + 1}, out));
+    CHECK(!decodes(NpcSeat{0, 0xF5E6F, 2, NpcSeat::kSeated}, out));
 }
 
 TEST(npc_attacks_round_trip_and_checks)
@@ -1736,6 +1884,17 @@ TEST(puppet_strafes_and_backs_up_facing_their_way)
     CHECK(diagonal.Flags({0, 0, 0, 0, 240, 240, 0, 0}) == (0x200 | 0x1 | 0x8));
 }
 
+TEST(npc_copy_plays_the_legs_its_npc_plays)
+{
+    coop::Steer steer;
+    // its path bumps back a little, but its NPC walks forward: forward
+    CHECK(steer.Flags({0, 0, 0, -3, 0, -40, 0, 0x101, true}) == (0x100 | 0x1));
+    CHECK(steer.Flags({0, 0, 0, 0, 30, 2, 0, 0x101, true}) == (0x100 | 0x1));
+    // far behind: steered back onto its path
+    coop::Steer behind;
+    CHECK((behind.Flags({0, 0, 0, 300, 0, 90, 0, 0x104, true}) & 0xF) == 0x1);
+}
+
 TEST(puppet_walks_back_onto_its_spot)
 {
     coop::Steer steer;
@@ -1820,6 +1979,34 @@ int main(int argc, char** argv)
     else
         std::printf("\nAll tests passed\n");
     return g_failures ? 1 : 0;
+}
+
+TEST(players_collide_is_the_hosts_switch)
+{
+    net::PlayersCollideOn m;
+    Bytes on = Encode(net::PlayersCollideOn{true});
+    Reader r1(on);
+    MsgType t;
+    CHECK(r1.Type(t) && t == MsgType::PlayersCollide && Decode(r1, m) && m.on);
+    net::Writer w(MsgType::PlayersCollide);
+    w.U8(2);
+    Bytes odd = w.Take();
+    Reader r2(odd);
+    CHECK(r2.Type(t) && !Decode(r2, m));
+
+    coop::Coop host, a;
+    CHECK(host.Host(kTestPort, "Host"));
+    host.SetPlayersCollide(true);
+    CHECK(!a.PlayersCollide());
+    CHECK(a.Join("127.0.0.1", kTestPort, "A"));
+    std::vector<coop::Coop*> all{&host, &a};
+    CHECK(RunUntil(all, [&] { return a.InGame() && a.PlayersCollide(); }));
+    a.SetPlayersCollide(false);
+    CHECK(a.PlayersCollide());
+    host.SetPlayersCollide(false);
+    CHECK(RunUntil(all, [&] { return !a.PlayersCollide(); }));
+    host.Stop();
+    a.Stop();
 }
 
 TEST(split_zones_off_a_door_takes_the_group)
@@ -2643,6 +2830,192 @@ TEST(rounds_given_with_harmless_guns_are_taken_back_but_not_its_own)
     CHECK(many.size() == coop::GivenRounds::kMaxKinds && many[0].second == INT32_MAX);
 }
 
+TEST(notes_are_shared_both_ways_once)
+{
+    coop::Coop host, a, b;
+    CHECK(host.Host(kTestPort, "Host"));
+    CHECK(a.Join("127.0.0.1", kTestPort, "A"));
+    CHECK((RunUntil({&host, &a}, [&] { return a.GetFriendState() == coop::FriendState::Joined; })));
+    CHECK(b.Join("127.0.0.1", kTestPort, "B"));
+    CHECK((RunUntil({&host, &a, &b}, [&] { return b.GetFriendState() == coop::FriendState::Joined; })));
+    a.ShareMyNotes({0x0011E111, 0x0011E112});
+    std::vector<coop::Coop::HeardNote> atHost, atB, atA;
+    CHECK((RunUntil({&host, &a, &b}, [&] {
+        for (auto& n : host.TakeHeardNotes()) atHost.push_back(n);
+        for (auto& n : b.TakeHeardNotes()) atB.push_back(n);
+        return atHost.size() >= 2 && atB.size() >= 2; })));
+    CHECK((atHost.size() == 2 && atHost[0].note == 0x0011E111 && atB.size() == 2));
+    host.ShareMyNotes({0x0011E111, 0x0011E112, 0x0011E113});
+    atB.clear();
+    CHECK((RunUntil({&host, &a, &b}, [&] {
+        for (auto& n : a.TakeHeardNotes()) atA.push_back(n);
+        for (auto& n : b.TakeHeardNotes()) atB.push_back(n);
+        return !atA.empty() && !atB.empty(); })));
+    CHECK((atA.size() == 1 && atA[0].note == 0x0011E113 && atB.size() == 1 && atB[0].note == 0x0011E113));
+    a.ShareMyNotes({0x0011E111, 0x0011E112, 0x0011E113});
+    atHost.clear();
+    RunUntil({&host, &a, &b}, [&] { for (auto& n : host.TakeHeardNotes()) atHost.push_back(n); return !atHost.empty(); }, 500);
+    CHECK(atHost.empty());
+    net::SharedNotes m{3, {}};
+    for (uint32_t i = 0; i < net::kMaxNotesPerMessage; ++i)
+        m.notes.push_back(0x00100000 + i);
+    net::Bytes data = net::Encode(m);
+    net::Reader r(data);
+    uint8_t type = 0;
+    net::SharedNotes back;
+    CHECK((r.U8(type) && type == static_cast<uint8_t>(net::MsgType::NoteShare) && net::Decode(r, back) &&
+        back.player == 3 && back.notes == m.notes));
+    host.Stop();
+    a.Stop();
+    b.Stop();
+}
+
+TEST(custom_map_markers_reach_everyone_follow_moves_and_go_when_removed_or_left)
+{
+    coop::Coop host, a, b;
+    CHECK(host.Host(kTestPort, "Host"));
+    CHECK(a.Join("127.0.0.1", kTestPort, "A"));
+    CHECK((RunUntil({&host, &a}, [&] { return a.GetFriendState() == coop::FriendState::Joined; })));
+    CHECK(b.Join("127.0.0.1", kTestPort, "B"));
+    CHECK((RunUntil({&host, &a, &b}, [&] {
+        return b.GetFriendState() == coop::FriendState::Joined && a.Remotes().size() == 2 && b.Remotes().size() == 2; })));
+    uint8_t aId = a.MyPlayerId(), bId = b.MyPlayerId();
+    CHECK((aId != bId && aId != coop::kHostPlayerId && bId != coop::kHostPlayerId));
+    auto at = [](const coop::Coop& c, uint8_t id, const net::MapMarker& want) {
+        auto it = c.Markers().find(id);
+        return it != c.Markers().end() && it->second.SamePlace(want) && it->second.player == id;
+    };
+    const net::MapMarker goodsprings{9, true, 0x000DA726, -70000.5f, 1200.f, 8000.25f};
+    a.ShareMyMarker(goodsprings);
+    CHECK((RunUntil({&host, &a, &b}, [&] { return at(host, aId, goodsprings) && at(b, aId, goodsprings); })));
+    CHECK((a.Markers().empty() && a.MyMarker().SamePlace(goodsprings) && host.Markers().size() == 1));
+    const net::MapMarker inside{0, true, 0x00104C1C, 10.f, -20.f, 30.f};
+    host.ShareMyMarker(inside);
+    CHECK((RunUntil({&host, &a, &b}, [&] {
+        return at(a, coop::kHostPlayerId, inside) && at(b, coop::kHostPlayerId, inside); })));
+    const net::MapMarker moved{aId, true, 0x000DA726, -60000.f, 1300.f, 7000.f};
+    uint32_t changes = b.MarkerChanges();
+    a.ShareMyMarker(moved);
+    a.ShareMyMarker(moved);
+    CHECK((RunUntil({&host, &a, &b}, [&] { return at(host, aId, moved) && at(b, aId, moved); })));
+    RunUntil({&host, &a, &b}, [&] { return false; }, 300);
+    CHECK(b.MarkerChanges() == changes + 1);
+    coop::Coop c;
+    CHECK(c.Join("127.0.0.1", kTestPort, "C"));
+    CHECK((RunUntil({&host, &a, &b, &c}, [&] {
+        return c.GetFriendState() == coop::FriendState::Joined && at(c, aId, moved) &&
+            at(c, coop::kHostPlayerId, inside); })));
+    CHECK(c.Markers().size() == 2);
+    a.ShareMyMarker(net::MapMarker{});
+    CHECK((RunUntil({&host, &a, &b, &c}, [&] {
+        return !host.Markers().count(aId) && !b.Markers().count(aId) && !c.Markers().count(aId); })));
+    CHECK((b.Markers().size() == 1 && at(b, coop::kHostPlayerId, inside)));
+    b.ShareMyMarker(goodsprings);
+    CHECK((RunUntil({&host, &a, &b, &c}, [&] { return at(a, bId, goodsprings) && at(c, bId, goodsprings); })));
+    b.Stop();
+    CHECK((RunUntil({&host, &a, &c}, [&] {
+        return !host.Markers().count(bId) && !a.Markers().count(bId) && !c.Markers().count(bId); })));
+    net::Bytes data = net::Encode(goodsprings);
+    net::Reader r(data);
+    uint8_t type = 0;
+    net::MapMarker back;
+    CHECK((r.U8(type) && type == static_cast<uint8_t>(net::MsgType::MarkerShare) && net::Decode(r, back) &&
+        back.player == 9 && back.SamePlace(goodsprings)));
+    net::Bytes gone = net::Encode(net::MapMarker{3, false, 0x1234, 1, 2, 3});
+    net::Reader r2(gone);
+    CHECK((gone.size() == 3 && r2.U8(type) && net::Decode(r2, back) && back.player == 3 && !back.placed &&
+        back.space == 0));
+    auto refused = [](const net::MapMarker& m) {
+        net::Bytes d = net::Encode(m);
+        net::Reader rr(d);
+        uint8_t ty = 0;
+        net::MapMarker out;
+        return rr.U8(ty) && !net::Decode(rr, out);
+    };
+    CHECK(refused(net::MapMarker{1, true, 0, 1, 2, 3}));
+    CHECK(refused(net::MapMarker{1, true, 0xFF000801, 1, 2, 3}));
+    CHECK(refused(net::MapMarker{1, true, 0x000DA726, std::nanf(""), 2, 3}));
+    CHECK(refused(net::MapMarker{1, true, 0x000DA726, 1, 2e9f, 3}));
+    net::Bytes odd = net::Encode(goodsprings);
+    odd[2] = 2;
+    net::Reader r3(odd);
+    CHECK((r3.U8(type) && !net::Decode(r3, back)));
+    host.Stop();
+    a.Stop();
+    c.Stop();
+}
+
+TEST(trade_gifts_reach_the_other_player_both_ways_and_come_back_when_they_left)
+{
+    coop::Coop host, a, b;
+    CHECK(host.Host(kTestPort, "Host"));
+    CHECK(a.Join("127.0.0.1", kTestPort, "A"));
+    CHECK((RunUntil({&host, &a}, [&] { return a.GetFriendState() == coop::FriendState::Joined; })));
+    CHECK(b.Join("127.0.0.1", kTestPort, "B"));
+    CHECK((RunUntil({&host, &a, &b}, [&] {
+        return b.GetFriendState() == coop::FriendState::Joined && a.Remotes().size() == 2 && b.Remotes().size() == 2; })));
+    auto idOf = [&](const char* name) {
+        for (const auto& [id, remote] : host.Remotes())
+            if (remote.name == name)
+                return static_cast<int>(id);
+        return -1;
+    };
+    int aId = idOf("A"), bId = idOf("B");
+    CHECK((aId > 0 && bId > 0 && aId != bId));
+    const std::vector<ItemCount> stims{{0x15169, 3}};
+    const std::vector<ItemCount> gun{{0xE3778, 1, 75, 2}, {0x96BDF, 40}};
+    std::vector<coop::TradeGift> atHost, atA, atB;
+    auto take = [&] {
+        for (auto& g : host.TakeTradeGifts()) atHost.push_back(std::move(g));
+        for (auto& g : a.TakeTradeGifts()) atA.push_back(std::move(g));
+        for (auto& g : b.TakeTradeGifts()) atB.push_back(std::move(g));
+    };
+    CHECK(a.GiveItems(static_cast<uint8_t>(bId), stims));
+    CHECK((RunUntil({&host, &a, &b}, [&] { take(); return !atB.empty(); })));
+    CHECK((atB.size() == 1 && atB[0].from == aId && !atB[0].returned && atB[0].items == stims && atHost.empty() &&
+        atA.empty()));
+    CHECK(host.GiveItems(static_cast<uint8_t>(aId), gun));
+    CHECK(b.GiveItems(coop::kHostPlayerId, stims));
+    CHECK((RunUntil({&host, &a, &b}, [&] { take(); return !atA.empty() && !atHost.empty(); })));
+    CHECK((atA.size() == 1 && atA[0].from == coop::kHostPlayerId && atA[0].items == gun));
+    CHECK((atHost.size() == 1 && atHost[0].from == bId && atHost[0].items == stims && atB.size() == 1));
+    CHECK(!a.GiveItems(9, stims));
+    CHECK(!host.GiveItems(9, stims));
+    CHECK(!b.GiveItems(static_cast<uint8_t>(bId), stims));
+    CHECK(!a.GiveItems(static_cast<uint8_t>(bId), {}));
+    CHECK(!a.GiveItems(static_cast<uint8_t>(bId), {{0xFF000801, 1}}));
+    b.Stop();
+    CHECK((RunUntil({&host}, [&] { return host.Remotes().size() == 1; })));
+    CHECK(a.GiveItems(static_cast<uint8_t>(bId), gun));
+    atA.clear();
+    CHECK((RunUntil({&host, &a}, [&] { take(); return !atA.empty(); })));
+    CHECK((atA.size() == 1 && atA[0].from == bId && atA[0].returned && atA[0].items == gun && atHost.size() == 1));
+    net::TradeGive m{2, 0, true, {}};
+    for (uint32_t i = 0; i < net::kMaxTradeKinds; ++i)
+        m.items.push_back({0x00100000 + i, static_cast<int32_t>(i + 1), static_cast<uint8_t>(i % 101), 0});
+    net::Bytes data = net::Encode(m);
+    net::Reader r(data);
+    uint8_t type = 0;
+    net::TradeGive back;
+    CHECK((r.U8(type) && type == static_cast<uint8_t>(net::MsgType::TradeGive) && net::Decode(r, back) &&
+        back.from == 2 && back.to == 0 && back.returned && back.items == m.items));
+    auto refused = [](const net::TradeGive& t) {
+        net::Bytes d = net::Encode(t);
+        net::Reader rr(d);
+        uint8_t ty = 0;
+        net::TradeGive out;
+        return rr.U8(ty) && !net::Decode(rr, out);
+    };
+    CHECK(refused(net::TradeGive{1, 2, false, {}}));
+    CHECK(refused(net::TradeGive{1, 2, false, {{0xFF000801, 1}}}));
+    net::Bytes tooMany = net::Encode(m);
+    tooMany[4] = static_cast<uint8_t>(net::kMaxTradeKinds + 1);
+    net::Reader r2(tooMany);
+    CHECK((r2.U8(type) && !net::Decode(r2, back)));
+    host.Stop();
+    a.Stop();
+}
+
 TEST(container_changes_reach_the_host_and_contents_reach_the_friend)
 {
     coop::Coop host, buddy;
@@ -2821,8 +3194,10 @@ TEST(friend_items_follow_the_host_and_send_own_pickups_and_drops)
 
     LocalItem dropped{0xFF000300, 0x4240, 24, true, 7, 8, 9, true};
     a = items.Look({dropped});
+    CHECK(a.drops.empty() && a.remove.empty());
+    a = items.Look({dropped});
     CHECK(a.drops.size() == 1 && a.drops[0].base == 0x4240 && a.drops[0].count == 24 && a.drops[0].x == 7 &&
-        a.remove == std::vector<uint32_t>{0xFF000300});
+        a.remove.empty());
     LocalItem distant{0xFF000400, 0x4240, 1, true, 900, 0, 0, false};
     a = items.Look({distant});
     CHECK(a.drops.empty() && a.remove == std::vector<uint32_t>{0xFF000400});
@@ -2830,9 +3205,10 @@ TEST(friend_items_follow_the_host_and_send_own_pickups_and_drops)
     LocalItem gun{0xFF000500, 0x4332, 1, true, 7, 8, 9, true};
     gun.health = 45;
     gun.mods = 2;
+    items.Look({gun});
     a = items.Look({gun});
     CHECK(a.drops.size() == 1 && a.drops[0].health == 45 && a.drops[0].mods == 2);
-    net::ItemState hostGun{0xFF001400, 0x4332, 1, true, 50, 0, 0};
+    net::ItemState hostGun{0xFF001400, 0x4332, 1, true, 500, 0, 0};
     hostGun.health = 30;
     hostGun.mods = 7;
     items.Heard(hostGun);
@@ -2879,6 +3255,9 @@ TEST(item_pickups_and_drops_reach_the_host_and_items_reach_friends)
     coop::LocalItem droppedGun{0xFF000310, 0x4332, 1, true, 7, 8, 9, true};
     droppedGun.health = 45;
     droppedGun.mods = 1;
+    buddy.LookAtItems({{0xFF000300, 0x4240, 24, true, 7, 8, 9, true}, droppedGun}, true);
+    buddy.LookAtItems({{0xFF000300, 0x4240, 24, true, 7, 8, 9, true}, droppedGun}, true);
+    Sleep(coop::kDropSoonestMs + 20);
     buddy.LookAtItems({{0xFF000300, 0x4240, 24, true, 7, 8, 9, true}, droppedGun}, true);
     std::vector<coop::Coop::ItemDropFrom> drops;
     CHECK(RunUntil({&host, &buddy}, [&] {
@@ -2930,11 +3309,14 @@ TEST(friend_items_real_pickups_and_quick_drops)
     a = items.Look({drop});
     CHECK(a.drops.empty());
     drop.present = true;
+    items.Look({drop});
     a = items.Look({drop});
-    CHECK((a.drops.size() == 1 && a.drops[0].count == 5 && a.remove == std::vector<uint32_t>{0xFF000300}));
+    CHECK((a.drops.size() == 1 && a.drops[0].count == 5 && a.remove.empty()));
     drop.present = false;
     a = items.Look({drop});
     CHECK(a.drops.empty());
+    items.Look({{0xFF000301, 0x4240, 1, true, 1, 1, 1, true}, {0xFF000302, 0x4241, 1, true, 2, 2, 2, true},
+        {0xFF000303, 0x15169, 2, true, 3, 3, 3, true}});
     a = items.Look({{0xFF000301, 0x4240, 1, true, 1, 1, 1, true}, {0xFF000302, 0x4241, 1, true, 2, 2, 2, true},
         {0xFF000303, 0x15169, 2, true, 3, 3, 3, true}});
     CHECK(a.drops.size() == 3);
@@ -3013,7 +3395,8 @@ TEST(friend_items_send_our_own_moves_and_follow_the_hosts)
     can.following = true;
     items.Heard({0x171CAA, 0x171CE0, 1, true, 170, 0, 0, 1.7f, 1.5f, 0}, 6500);
     a = items.Look({can}, true, 6500);
-    CHECK(a.move.empty() && a.moved.empty());
+    CHECK((a.move.size() == 1 && a.move[0].rx == 1.7f && a.moved.empty()));
+    can.rx = 1.7f;
     can.x = 400;
     items.Heard({0x171CAA, 0x171CE0, 1, true, 400, 0, 0, 1.6f, 1.5f, 0}, 7000);
     a = items.Look({can}, true, 7000);
@@ -3072,6 +3455,28 @@ TEST(friend_items_send_our_own_moves_and_follow_the_hosts)
     items.Heard({0x178A81, 0xCD5AE, 1, true, 0, 0, 9448}, 40000);
     a = items.Look({weed}, true, 40000);
     CHECK(a.move.size() == 1 && a.move[0].z == 9448);
+}
+
+TEST(friend_items_we_push_are_ours_not_put_back)
+{
+    using coop::LocalItem;
+    coop::FriendItems items;
+    LocalItem cup{0x171CB0, 0x171CE0, 1, true, 100, 0, 0, true};
+    items.Heard({0x171CB0, 0x171CE0, 1, true, 100, 0, 0}, 1000);
+    auto a = items.Look({cup}, true, 1000);
+    CHECK(a.moved.empty() && a.move.empty());
+    a = items.Look({cup}, true, 1500);
+    cup.x = 101;
+    items.Heard({0x171CB0, 0x171CE0, 1, true, 100, 0, 0}, 2000);
+    a = items.Look({cup}, true, 2000);
+    CHECK((a.moved.size() == 1 && a.moved[0].x == 101 && a.move.empty()));
+    LocalItem distant{0x171CB1, 0x171CE0, 1, true, 500, 0, 0, false};
+    items.Heard({0x171CB1, 0x171CE0, 1, true, 500, 0, 0}, 3000);
+    items.Look({distant}, true, 3000);
+    distant.x = 503;
+    items.Heard({0x171CB1, 0x171CE0, 1, true, 500, 0, 0}, 3500);
+    a = items.Look({distant}, true, 3500);
+    CHECK(a.moved.empty() && a.move.size() == 1 && a.move[0].x == 500);
 }
 
 TEST(friend_movables_move_both_ways_but_are_never_picked_up)
@@ -4078,6 +4483,125 @@ TEST(chat_goes_to_everyone_through_the_host)
     host.Stop();
 }
 
+TEST(friend_drops_are_reported_while_they_fall)
+{
+    using coop::LocalItem;
+    coop::FriendItems items;
+    items.Look({});
+    LocalItem gun{0xFF000300, 0x4332, 1, true, 100, 100, 50, true};
+    CHECK(items.Look({gun}).drops.empty());
+    gun.z = 20;
+    auto a = items.Look({gun});
+    CHECK((a.drops.size() == 1 && a.drops[0].z == 20 && a.remove.empty()));
+    gun.z = 5;
+    CHECK(items.Look({gun}).drops.empty());
+    LocalItem stim{0xFF000301, 0x15169, 1, true, 0, 0, 40, true};
+    CHECK(items.Look({stim}).drops.empty());
+    stim.present = false;
+    CHECK(items.Look({stim}).drops.empty());
+    stim.present = true;
+    stim.z = 10;
+    CHECK(items.Look({stim}).drops.empty());
+    LocalItem carried{0xFF000302, 0x4240, 3, true, 0, 0, 0, true};
+    size_t sent = 0;
+    for (int i = 0; i < coop::kDropMaxLooks; ++i)
+    {
+        carried.x = static_cast<float>(i * 50);
+        sent += items.Look({carried}).drops.size();
+    }
+    CHECK(sent == 1);
+}
+
+TEST(npc_pose_round_trip_and_checks)
+{
+    NpcPose in;
+    in.ref = 0xFF001234;
+    in.bonesHash = 0xABCDEF01;
+    in.x = -70974.5f; in.y = 2329.5f; in.z = 8380.0f;
+    in.rootX = 1.5f; in.rootY = -2.5f; in.rootZ = 3.25f;
+    for (int i = 0; i < 22 * 4; ++i)
+        in.quats.push_back(static_cast<int16_t>(i * 300 - 13000));
+    for (int i = 0; i < 22 * 7; ++i)
+        in.world.push_back(static_cast<int16_t>(i * 200 - 15000));
+    Bytes b = Encode(in);
+    Reader r(b);
+    MsgType type;
+    NpcPose out;
+    CHECK(r.Type(type) && type == MsgType::NpcPose && Decode(r, out));
+    CHECK(out.ref == in.ref && out.bonesHash == in.bonesHash && out.rootZ == 3.25f && out.x == in.x && out.z == in.z &&
+        out.quats == in.quats && out.world == in.world);
+    NpcPose short_ = in;
+    short_.world.resize(5);
+    Bytes b3 = Encode(short_);
+    Reader r3(b3);
+    CHECK(r3.Type(type) && Decode(r3, out) && out.world.empty());
+    NpcPose bad = in;
+    bad.rootX = NAN;
+    Bytes b2 = Encode(bad);
+    Reader r2(b2);
+    CHECK(r2.Type(type) && !Decode(r2, out));
+}
+
+TEST(friend_drops_not_placed_yet_are_never_reported)
+{
+    using coop::LocalItem;
+    coop::FriendItems items;
+    items.Look({}, true, 1000);
+    LocalItem ammo{0xFF000300, 0x4240, 32, true, 0, 0, 0, true};
+    size_t reported = 0;
+    for (uint32_t t = 1000; t <= 11000; t += 500)
+        reported += items.Look({ammo}, true, t).drops.size();
+    CHECK(reported == 0);
+    ammo.x = 40; ammo.y = 50; ammo.z = 8;
+    auto a = items.Look({ammo}, true, 11500);
+    CHECK(a.drops.size() == 1 && a.drops[0].x == 40 && a.drops[0].z == 8 && a.remove.empty());
+}
+
+TEST(friend_drops_become_the_copy_of_the_hosts_item)
+{
+    using coop::LocalItem;
+    coop::FriendItems items;
+    items.Look({});
+    LocalItem gun{0xFF000300, 0x4332, 1, true, 100, 100, 5, true};
+    items.Look({gun});
+    auto a = items.Look({gun});
+    CHECK(a.drops.size() == 1 && a.remove.empty());
+    items.Heard({0xFF001400, 0x4332, 1, true, 110, 100, 5});
+    a = items.Look({gun});
+    CHECK((a.make.empty() && a.remove.empty() && a.adopted.size() == 1 && a.adopted[0].hostRef == 0xFF001400 &&
+        a.adopted[0].ourRef == 0xFF000300 && items.Copies() == 1));
+    CHECK((a.moved.size() == 1 && a.moved[0].ref == 0xFF001400 && a.moved[0].x == 100));
+    a = items.Look({gun});
+    CHECK(a.make.empty() && a.remove.empty() && a.drops.empty() && a.move.empty());
+
+    LocalItem rolled{0xFF000303, 0x4332, 1, true, 400, 400, 5, true};
+    items.Look({gun, rolled});
+    CHECK(items.Look({gun, rolled}).drops.size() == 1);
+    rolled.x = 700;
+    items.Look({gun, rolled});
+    items.Heard({0xFF001402, 0x4332, 1, true, 400, 400, 5});
+    a = items.Look({gun, rolled});
+    CHECK((a.make.empty() && a.adopted.size() == 1 && a.adopted[0].ourRef == 0xFF000303));
+
+    LocalItem stim{0xFF000301, 0x15169, 2, true, 0, 0, 5, true};
+    items.Look({gun, stim});
+    a = items.Look({gun, stim});
+    CHECK(a.drops.size() == 1);
+    items.Look({gun});
+    items.Heard({0xFF001401, 0x15169, 2, true, 1, 1, 5});
+    a = items.Look({gun});
+    CHECK((a.make.empty() && a.takes.size() == 1 && a.takes[0].ref == 0xFF001401));
+
+    LocalItem ammo{0xFF000302, 0x4240, 7, true, 50, 50, 5, true};
+    items.Look({gun, ammo});
+    CHECK(items.Look({gun, ammo}).drops.size() == 1);
+    size_t removed = 0;
+    for (int i = 0; i < coop::kAdoptLooks; ++i)
+        for (uint32_t r : items.Look({gun, ammo}).remove)
+            removed += r == 0xFF000302;
+    CHECK(removed == 1);
+}
+
 TEST(friend_items_drops_with_reused_ids_are_still_sent)
 {
     using coop::LocalItem;
@@ -4085,12 +4609,14 @@ TEST(friend_items_drops_with_reused_ids_are_still_sent)
     items.Look({});
 
     LocalItem first{0xFF000300, 0x4240, 5, true, 7, 8, 9, true};
+    items.Look({first});
     auto a = items.Look({first});
     CHECK(a.drops.size() == 1);
     LocalItem gone = first;
     gone.present = false;
     items.Look({gone});
     LocalItem second{0xFF000300, 0x15169, 1, true, 7, 8, 9, true};
+    items.Look({second});
     a = items.Look({second});
     CHECK((a.drops.size() == 1 && a.drops[0].base == 0x15169));
 
@@ -4102,6 +4628,7 @@ TEST(friend_items_drops_with_reused_ids_are_still_sent)
     a = items.Look({});
     CHECK(a.takes.size() == 1);
     LocalItem reused{0xFF000400, 0x4240, 20, true, 5, 5, 5, true};
+    items.Look({reused});
     a = items.Look({reused});
     CHECK((a.drops.size() == 1 && a.drops[0].base == 0x4240 && a.drops[0].count == 20));
     items.Heard({0xFF00131C, 0x15169, 1, false, 100, 0, 0});
@@ -4122,6 +4649,14 @@ TEST(quest_messages_round_trip_and_checks)
     QuestStates out;
     CHECK((decodes(QuestStates{{vcg02, vmq01}}, out) && out.quests.size() == 2 && out.quests[0] == vcg02 &&
         out.quests[1] == vmq01));
+    QuestState withVars = vcg02;
+    double boomersAgreed = 1.0, count = 37.5;
+    uint64_t a, c;
+    std::memcpy(&a, &boomersAgreed, 8);
+    std::memcpy(&c, &count, 8);
+    withVars.vars = {{1, a}, {2, c}, {3, 0x0010A214ull}};
+    CHECK((decodes(QuestStates{{withVars}}, out) && out.quests.size() == 1 && out.quests[0] == withVars &&
+        out.quests[0].vars.size() == 3 && out.quests[0].vars[2].second == 0x0010A214ull));
     CHECK(!decodes(QuestStates{}, out));
     for (int i = 0; i < 3; ++i)
     {
@@ -5483,24 +6018,29 @@ TEST(a_friends_gains_reach_the_host_and_other_friends)
     host.Stop();
 }
 
-TEST(talk_lock_lets_one_player_talk_at_a_time)
+TEST(talk_lock_one_conversation_per_npc)
 {
     coop::TalkLock lock;
-    CHECK(lock.MayTalk(0) && lock.MayTalk(2));
+    CHECK(lock.MayTalk(0, 0x1234) && lock.MayTalk(2, 0x1234));
     CHECK(lock.Report(2, true, 0x1234));
-    CHECK(lock.Busy() && lock.Talker() == 2 && lock.Npc() == 0x1234);
-    CHECK(!lock.Report(0, true, 0x5678));
-    CHECK(!lock.MayTalk(0) && lock.MayTalk(2));
-    CHECK(lock.Report(2, true, 0x9999));
-    CHECK(lock.Npc() == 0x9999);
-    CHECK(lock.Report(0, false, 0));
-    CHECK(lock.Busy() && lock.Talker() == 2);
-    CHECK(lock.Report(2, false, 0));
-    CHECK(!lock.Busy() && lock.Npc() == 0 && lock.MayTalk(0));
+    CHECK(lock.Busy() && lock.IsTalking(2) && lock.NpcOf(2) == 0x1234);
+    CHECK(!lock.Report(0, true, 0x1234));
+    CHECK(!lock.MayTalk(0, 0x1234) && lock.MayTalk(2, 0x1234));
+    CHECK(lock.TalkerOf(0x1234, 0) == 2 && lock.TalkerOf(0x1234, 2) == -1);
     CHECK(lock.Report(0, true, 0x5678));
+    CHECK(lock.IsTalking(0) && lock.IsTalking(2));
+    CHECK(lock.Report(2, true, 0x9999));
+    CHECK(lock.NpcOf(2) == 0x9999 && lock.MayTalk(0, 0x1234));
+    CHECK(lock.Report(1, true, 0) && lock.Report(3, true, 0));
+    CHECK(lock.Report(2, false, 0));
+    CHECK(!lock.IsTalking(2) && lock.IsTalking(0));
     lock.Left(3);
-    CHECK(lock.Busy() && lock.Talker() == 0);
+    lock.Left(1);
     lock.Left(0);
+    CHECK(!lock.Busy());
+    lock.Set(4, true, 0x42);
+    CHECK(lock.IsTalking(4) && !lock.MayTalk(0, 0x42));
+    lock.Set(4, false, 0);
     CHECK(!lock.Busy());
 }
 
@@ -5537,7 +6077,7 @@ TEST(dialogue_messages_round_trip_and_checks)
     CHECK(!line({0x10F1A2, false, 0x14}, l));
 }
 
-TEST(one_conversation_at_a_time_and_only_the_talkers_lines_reach_the_host)
+TEST(one_conversation_per_npc_and_only_talkers_lines_reach_the_host)
 {
     coop::Coop host, a, b;
     CHECK(host.Host(kTestPort, "Host"));
@@ -5547,25 +6087,30 @@ TEST(one_conversation_at_a_time_and_only_the_talkers_lines_reach_the_host)
         return a.GetFriendState() == coop::FriendState::Joined && b.GetFriendState() == coop::FriendState::Joined;
     }));
     a.SetMyConversation(true, 0x104C0C);
-    CHECK(RunUntil({&host, &a, &b}, [&] { return b.Talk().Busy() && a.Talk().Busy(); }));
-    CHECK(b.Talk().Talker() == a.MyPlayerId() && b.Talk().Npc() == 0x104C0C);
-    CHECK(a.MayTalk() && !b.MayTalk() && !host.MayTalk());
-    host.SetMyConversation(true, 0x111111);
-    CHECK(host.Talk().Talker() == a.MyPlayerId());
+    CHECK(RunUntil({&host, &a, &b}, [&] { return b.Talk().IsTalking(a.MyPlayerId()) && a.Talk().Busy(); }));
+    CHECK(b.Talk().NpcOf(a.MyPlayerId()) == 0x104C0C);
+    CHECK(a.MayTalk(0x104C0C) && !b.MayTalk(0x104C0C) && !host.MayTalk(0x104C0C));
+    CHECK(b.MayTalk(0x222222) && host.MayTalk(0x111111));
+    host.SetMyConversation(true, 0x104C0C);
+    CHECK(!host.Talk().IsTalking(host.MyPlayerId()));
     b.SetMyConversation(true, 0x222222);
+    CHECK(RunUntil({&host, &a, &b}, [&] { return host.Talk().IsTalking(b.MyPlayerId()); }));
     b.SendDialogueLine({0x10F1A2, false, 0x222222});
     a.SendDialogueLine({0x10F1A3, false, 0x104C0C});
     std::vector<coop::Coop::DialogueLineFrom> lines;
     CHECK(RunUntil({&host, &a, &b}, [&] {
         for (auto& l : host.TakeDialogueLines()) lines.push_back(l);
-        return !lines.empty();
+        return lines.size() >= 2;
     }));
-    CHECK(lines.size() == 1 && lines[0].playerId == a.MyPlayerId() && lines[0].line.info == 0x10F1A3);
-    CHECK(host.Talk().Talker() == a.MyPlayerId() && host.Talk().Npc() == 0x104C0C);
+    CHECK(lines.size() == 2);
+    CHECK(host.Talk().NpcOf(a.MyPlayerId()) == 0x104C0C && host.Talk().NpcOf(b.MyPlayerId()) == 0x222222);
     a.SetMyConversation(false, 0);
-    CHECK(RunUntil({&host, &a, &b}, [&] { return !b.Talk().Busy() && !host.Talk().Busy(); }));
+    CHECK(RunUntil({&host, &a, &b}, [&] { return !b.Talk().IsTalking(a.MyPlayerId()) && !host.Talk().IsTalking(a.MyPlayerId()); }));
+    CHECK(host.Talk().IsTalking(b.MyPlayerId()) && a.Talk().IsTalking(b.MyPlayerId()));
+    b.SetMyConversation(false, 0);
+    CHECK(RunUntil({&host, &a, &b}, [&] { return !a.Talk().Busy() && !host.Talk().Busy(); }));
     b.SetMyConversation(true, 0x222222);
-    CHECK(RunUntil({&host, &a, &b}, [&] { return a.Talk().Busy() && a.Talk().Talker() == b.MyPlayerId(); }));
+    CHECK(RunUntil({&host, &a, &b}, [&] { return a.Talk().IsTalking(b.MyPlayerId()); }));
     host.ShareProgressFor(b.MyPlayerId(), 20, 0);
     std::vector<Progress> atA, atB;
     CHECK(RunUntil({&host, &a, &b}, [&] {
@@ -5942,6 +6487,10 @@ TEST(a_wait_vote_reaches_everyone_and_everyone_waits)
         for (auto& e : a.TakeWaitEvents()) atA.push_back(e);
         for (auto& e : b.TakeWaitEvents()) atB.push_back(e);
     };
+    auto settle = [&] {
+        RunUntil({&host, &a, &b}, [&] { take(); return false; }, 300);
+        atHost.clear(), atA.clear(), atB.clear();
+    };
     a.AskToWait(6, false);
     CHECK(RunUntil({&host, &a, &b}, [&] { take(); return !atHost.empty() && !atB.empty(); }));
     CHECK(atHost[0].kind == Kind::Asked && atHost[0].requester == a.MyPlayerId() && atHost[0].hours == 6);
@@ -5951,7 +6500,7 @@ TEST(a_wait_vote_reaches_everyone_and_everyone_waits)
     CHECK(RunUntil({&host, &a, &b}, [&] { take(); return atA.size() == 1 && atB.size() == 2 && atHost.size() == 2; }));
     CHECK(atA[0].kind == Kind::Start && atA[0].hours == 6 && !atA[0].sleep);
     CHECK(atB[1].kind == Kind::Start && atHost[1].kind == Kind::Start);
-    atHost.clear(), atA.clear(), atB.clear();
+    settle();
     host.AskToWait(8, true);
     CHECK(RunUntil({&host, &a, &b}, [&] { take(); return !atA.empty() && !atB.empty(); }));
     CHECK(atA[0].kind == Kind::Asked && atA[0].sleep && atHost.empty());
@@ -5959,13 +6508,13 @@ TEST(a_wait_vote_reaches_everyone_and_everyone_waits)
     CHECK(RunUntil({&host, &a, &b}, [&] { take(); return atHost.size() == 1 && atA.size() == 2; }));
     CHECK(atHost[0].kind == Kind::Refused && atHost[0].refusedBy == b.MyPlayerId());
     CHECK(atA[1].kind == Kind::Refused);
-    atHost.clear(), atA.clear(), atB.clear();
+    settle();
     a.AskToWait(2, false);
     CHECK(RunUntil({&host, &a, &b}, [&] { take(); return !atB.empty(); }));
     a.AskToWait(0, false);
     CHECK(RunUntil({&host, &a, &b}, [&] { take(); return atB.size() == 2; }));
     CHECK(atB[1].kind == Kind::Refused && atB[1].refusedBy == kNobody);
-    atHost.clear(), atA.clear(), atB.clear();
+    settle();
     a.AskToWait(3, false);
     CHECK(RunUntil({&host, &a, &b}, [&] { take(); return !atHost.empty() && !atB.empty(); }));
     b.AnswerWait(true);
@@ -6779,6 +7328,38 @@ TEST(a_place_anyone_can_fast_travel_to_everyone_can)
     CHECK(atBob == std::vector<uint32_t>{0x10C69A});
 }
 
+TEST(map_markers_the_story_shows_reach_the_others)
+{
+    MsgType t;
+    std::vector<uint32_t> got;
+    Bytes b = net::EncodeShownMarkers({0x10C69A, 0x0E1A1B});
+    Reader r(b);
+    CHECK(r.Type(t) && t == MsgType::ShownMarkers && net::DecodeShownMarkers(r, got) &&
+        got == (std::vector<uint32_t>{0x10C69A, 0x0E1A1B}));
+    Bytes made = net::EncodeShownMarkers({0xFF000801});
+    Reader rm(made);
+    CHECK(rm.Type(t) && !net::DecodeShownMarkers(rm, got));
+
+    coop::Coop host, a, b2;
+    CHECK(host.Host(kTestPort, "Host"));
+    CHECK(a.Join("127.0.0.1", kTestPort, "Ann"));
+    CHECK(b2.Join("127.0.0.1", kTestPort, "Bob"));
+    CHECK(RunUntil({&host, &a, &b2}, [&] {
+        return a.GetFriendState() == coop::FriendState::Joined && b2.GetFriendState() == coop::FriendState::Joined;
+    }));
+    host.ShareShownMarkers({0x0E1A1B});
+    std::vector<uint32_t> atAnn, atBob;
+    CHECK(RunUntil({&host, &a, &b2}, [&] {
+        for (uint32_t m : a.TakeShownMarkers())
+            atAnn.push_back(m);
+        for (uint32_t m : b2.TakeShownMarkers())
+            atBob.push_back(m);
+        return !atAnn.empty() && !atBob.empty();
+    }));
+    CHECK(atAnn == std::vector<uint32_t>{0x0E1A1B} && atBob == atAnn);
+    CHECK(a.TakeTravelMarkers().empty());
+}
+
 TEST(a_players_furniture_animation_reaches_the_others)
 {
     const std::string chair = "Meshes\\Characters\\_Male\\IdleAnims\\DynamicIdle_ChairSit.kf";
@@ -6825,7 +7406,7 @@ TEST(party_perks_reach_everyone_and_leave_with_their_player)
     Reader r(b);
     CHECK(r.Type(t) && t == MsgType::PartyPerks && Decode(r, m) && m.player == 2 &&
         m.perks == (coop::kScrounger | coop::kCertifiedTech));
-    Bytes bad = Encode(net::PartyPerks{2, 0x10});
+    Bytes bad = Encode(net::PartyPerks{2, 0x20});
     Reader rb(bad);
     CHECK(rb.Type(t) && !Decode(rb, m));
 
@@ -7390,21 +7971,34 @@ TEST(friends_face_gets_its_skin_tone_on_each_head_the_game_builds)
           face.TimeToLook(1000 + FaceTone::kLookMs));
     CHECK(!face.Check(0, true, 1000));
     CHECK(!face.Check(0x1000, false, 1000));
-    CHECK(face.Check(0x1000, true, 1000));
-    face.Made(0x1000, 1000);
-    CHECK(!face.Check(0x2000, true, 1000 + FaceTone::kSettleMs - 1));
-    CHECK(!face.Check(0x2000, true, 1000 + FaceTone::kEveryMs));
-    CHECK(!face.Check(0x2000, true, 999999));
-    CHECK(face.Check(0x3000, true, 1000000));
-    face.Made(0x3000, 1000000);
-    CHECK(!face.Check(0x3000, true, 1000000 + FaceTone::kSettleMs));
-    CHECK(!face.Check(0x4000, true, 1000000 + FaceTone::kSettleMs + 1));
-    CHECK(face.Check(0x4000, true, 1000000 + FaceTone::kEveryMs));
+    CHECK(!face.Check(0x1000, true, 1000));
+    CHECK(!face.Check(0x1000, true, 1000 + FaceTone::kStableMs - 1));
+    CHECK(face.Check(0x1000, true, 1000 + FaceTone::kStableMs));
+    const uint32_t t = 1000 + FaceTone::kStableMs;
+    face.Made(0x1000, t);
+    CHECK(!face.Check(0x2000, true, t + FaceTone::kSettleMs - 1));
+    CHECK(!face.Check(0x2000, true, t + FaceTone::kSettleMs + FaceTone::kStableMs + 1));
+    const uint32_t g = 1000000;
+    CHECK(!face.Check(0x3000, true, g));
+    CHECK(!face.Check(0x3000, true, g + FaceTone::kStableMs - 1));
+    CHECK(face.Check(0x3000, true, g + FaceTone::kStableMs));
+    face.Made(0x3000, g + FaceTone::kStableMs);
+    CHECK(!face.Check(0x4000, true, g + FaceTone::kStableMs + 1));
+    CHECK(!face.Check(0x5000, true, g + 100000));
+    CHECK(!face.Check(0x6000, true, g + 100000 + FaceTone::kStableMs));
+    CHECK(face.Check(0x6000, true, g + 100000 + 2 * FaceTone::kStableMs));
+    FaceTone late;
+    late.Made(0x7000, 5000);
+    CHECK(!late.Check(0x8000, true, 5000 + FaceTone::kSettleMs + 1000));
+    CHECK(!late.Check(0x8000, true, 5000 + FaceTone::kSettleMs + 1000 + FaceTone::kStableMs + 1));
+    CHECK(!late.Check(0x8000, true, 5000 + 200000));
+    CHECK(!late.Check(0x9000, true, 300000));
+    CHECK(late.Check(0x9000, true, 300000 + FaceTone::kStableMs));
     FaceTone wrap;
-    wrap.Made(0x1000, 0xFFFFFFFFu - FaceTone::kEveryMs + 1);
-    CHECK(!wrap.Check(0x1000, true, 0xFFFFFFFFu));
+    wrap.Made(0x1000, 0xFFFFFFFFu - FaceTone::kSettleMs + 1);
     CHECK(!wrap.Check(0x2000, true, 0xFFFFFFFFu));
-    CHECK(wrap.Check(0x2000, true, 1));
+    CHECK(!wrap.Check(0x3000, true, FaceTone::kEveryMs));
+    CHECK(wrap.Check(0x3000, true, FaceTone::kEveryMs + FaceTone::kStableMs));
 }
 
 TEST(far_interiors_follow_friends_in_other_interiors)
@@ -7546,6 +8140,7 @@ TEST(items_carry_their_place_and_copies_stay_in_it)
 
     items.Made(0xFF001202, 0xFF000402);
     coop::LocalItem dropped{0xFF000410, 0x4240, 3, true, 7, 8, 9, true};
+    items.Look({dropped});
     a = items.Look({dropped});
     CHECK(a.drops.size() == 1 && a.drops[0].space == outside && a.drops[0].count == 3);
 }

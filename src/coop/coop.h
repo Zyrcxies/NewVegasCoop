@@ -25,6 +25,7 @@
 
 #include <cstdint>
 #include <map>
+#include <utility>
 #include <memory>
 #include <set>
 #include <string>
@@ -51,6 +52,7 @@ namespace coop
     constexpr uint32_t kPoseIntervalMs = 50;
     constexpr uint32_t kIdlePoseIntervalMs = 1000;
     constexpr float kMaxHitDamage = 10000;
+    constexpr float kScriptKillDamage = kMaxHitDamage - 1;
     constexpr size_t kMaxQueuedHits = 64;
     constexpr size_t kMaxQueuedAttacks = 32;
     constexpr uint32_t kHealthIntervalMs = 200;
@@ -61,7 +63,8 @@ namespace coop
     constexpr float kSamePlaceDistance = 1500;
     constexpr uint32_t kTravelCooldownMs = 5000;
     constexpr size_t kMaxNpcs = net::kMaxNpcsPerMessage;
-    constexpr size_t kMaxKnownNpcs = 2 * kMaxNpcs;
+    constexpr size_t kMaxSharedNpcs = 120;
+    constexpr size_t kMaxKnownNpcs = 2 * kMaxSharedNpcs;
     constexpr uint32_t kNpcTimeoutMs = 3000;
     constexpr size_t kBodyListsATime = 4;
     constexpr uint32_t kNpcGearResendMs = 5000;
@@ -76,9 +79,9 @@ namespace coop
     constexpr size_t kMaxQueuedQuests = 4096;
     constexpr size_t kMaxQueuedMarkers = 4096;
     constexpr uint32_t kItemResendMs = 3000;
-    constexpr float kItemSendMoveDistance = 16;
-    constexpr float kItemSendTurn = 0.1f;
-    constexpr uint32_t kMaxItemMovesPerSecond = 64;
+    constexpr float kItemSendMoveDistance = 4;
+    constexpr float kItemSendTurn = 0.05f;
+    constexpr uint32_t kMaxItemMovesPerSecond = 240;
     constexpr float kMaxItemMoveReach = 4096;
     constexpr size_t kMaxQueuedItemMoves = 128;
 
@@ -120,8 +123,19 @@ namespace coop
         std::vector<uint32_t> gear;
         uint32_t gearChanges = 0;
         float health = 0, maxHealth = 0;
+        uint8_t crippled = 0;
+        uint32_t idle = 0;   // the special animation their character plays
         bool Downed() const { return IsDowned(health, maxHealth); }
     };
+
+    struct HeardNote { uint32_t note; uint8_t from; };
+    struct TradeGift
+    {
+        uint8_t from = 0;
+        bool returned = false;
+        std::vector<net::ItemCount> items;
+    };
+    constexpr size_t kMaxQueuedTradeGifts = 256;
 
     struct RemoteNpc
     {
@@ -129,7 +143,9 @@ namespace coop
         uint32_t heardAt = 0;
         uint32_t stateTime = 0;
         bool dead = false, down = false, sitting = false;
+        bool knocked = false;
         uint16_t limbs = 0;
+        uint16_t exploded = 0;
         uint8_t pile = 0;
         float health = 0, maxHealth = 0;
         uint32_t idle = 0;
@@ -180,7 +196,7 @@ namespace coop
             uint8_t refusedBy = net::kNobody;
         };
         struct SaveAsk { uint8_t playerId; bool load; std::string name; };
-        struct SentNpc { net::NpcState state; uint32_t at = 0; uint32_t space = 0; };
+        struct SentNpc { net::NpcState state; uint32_t at = 0; uint32_t space = 0; bool settled = true; };
         struct NpcGearSent { std::vector<net::WornItem> items; uint32_t sentAt = 0; bool changed = true; };
         struct HostView
         {
@@ -201,10 +217,12 @@ namespace coop
         Pose m_myPose, m_sentPose;
         bool m_hasPose = false;
         uint32_t m_lastPoseSent = 0;
+        bool m_poseSettled = true;
         bool m_gearToSend = false;
         std::vector<HitReport> m_hits;
         std::vector<AttackReport> m_attacks;
         float m_myHealth = 0, m_myMaxHealth = 0;
+        uint8_t m_myCrippled = 0;
         bool m_healthToSend = false;
         uint32_t m_lastHealthSent = 0;
         float m_damage = 0;
@@ -226,6 +244,7 @@ namespace coop
         static constexpr uint32_t kSoloTripMs = 60000;
         uint32_t m_soloTo = 0, m_soloAt = 0;
         bool m_splitZones = false;
+        bool m_playersCollide = false;
         bool m_regroup = false;
         Pose m_expect;
         bool m_expecting = false;
@@ -259,6 +278,28 @@ namespace coop
         HostBodies m_hostBodies;
         std::vector<uint32_t> m_sharedBoxes;
         FriendBodies m_friendBodies;
+        std::set<uint32_t> m_notesKnown;
+        std::vector<HeardNote> m_heardNotes;
+        std::vector<TradeGift> m_tradeGifts;
+        bool m_myMarkerSent = true;
+        std::map<uint8_t, net::MapMarker> m_markers;
+        std::vector<uint32_t> m_grabsByOthers;
+        std::vector<net::RefVars> m_refVars;
+        std::vector<net::GlobalStates> m_globals;
+        int m_hostDifficulty = -1;
+        std::map<uint32_t, net::NpcSeat> m_npcSeats;
+        std::vector<net::RefOwner> m_refOwners;
+        std::vector<net::WorldCommand> m_worldCommands;
+        std::vector<net::NpcPush> m_npcPushes;
+        uint32_t m_myIdle = 0;
+        std::map<uint8_t, bool> m_placeRunSent;
+        bool m_hostRunsMyPlace = true;
+        std::vector<net::FriendVarWrite> m_friendVarWrites;
+        std::vector<uint8_t> m_leavings;
+        std::vector<net::TerminalState> m_terminals;
+        std::vector<net::QuestItems> m_questItems;
+        std::vector<net::NpcPose> m_npcPoses;
+        std::vector<net::NpcLimbs> m_limbReports;
         std::vector<net::ItemCount> m_refunds;
         std::vector<net::ItemState> m_myItems;
         std::map<uint32_t, net::ItemState> m_sentItems;
@@ -313,6 +354,7 @@ namespace coop
         bool m_downloading = false;
         std::vector<net::QuestState> m_questStates;
         std::vector<net::RefEnable> m_refEnables;
+        std::vector<net::RefEnable> m_friendEnables;
         std::vector<net::ObjectState> m_objectStates;
         std::vector<std::pair<uint8_t, net::ObjectLow>> m_objectLows;
         std::vector<net::TerminalUse> m_terminalUses;
@@ -321,6 +363,7 @@ namespace coop
         std::vector<net::Progress> m_progress;
         std::vector<net::Reputation> m_reputations;
         std::vector<uint32_t> m_travelMarkers;
+        std::vector<uint32_t> m_shownMarkers;
         std::vector<uint8_t> m_teleports;
         std::vector<std::pair<uint8_t, net::ReputationGain>> m_repGains;
         TalkLock m_talk;
@@ -395,7 +438,18 @@ namespace coop
         }
         void SetSplitZones(bool on);
         bool SplitZones() const { return m_splitZones; }
+        void SetPlayersCollide(bool on);
+        bool PlayersCollide() const { return m_playersCollide; }
         void SetMyGear(std::vector<uint32_t> items);
+        void SetMyIdle(uint32_t idle);
+        // host: whether our game runs the place that player is in (sent on change)
+        void SetPlaceRun(uint8_t playerId, bool runs);
+        // friend: whether the host's game runs the place we're in (true until told)
+        bool HostRunsMyPlace() const { return m_hostRunsMyPlace; }
+        void SendFriendVarWrite(const net::FriendVarWrite& m);
+        std::vector<net::FriendVarWrite> TakeFriendVarWrites() { return std::exchange(m_friendVarWrites, {}); }
+        void SendNpcPush(const net::NpcPush& m);
+        std::vector<net::NpcPush> TakeNpcPushes() { return std::move(m_npcPushes); }
         void ReportHit(uint32_t targetRef, float damage, bool killed = false);
         void ReportPile(uint32_t hostRef, uint8_t kind) const;
         std::vector<net::NpcPile> TakePiles() { return std::move(m_piles); }
@@ -437,7 +491,7 @@ namespace coop
         std::vector<std::string> TakeDesyncNotices() { return std::move(m_desyncNotices); }
         std::vector<net::ExplosionAt> TakeExplosions() { return std::move(m_explosions); }
         std::vector<AttackReport> TakeAttacks() { return std::move(m_attacks); }
-        void SetMyHealth(float health, float maxHealth);
+        void SetMyHealth(float health, float maxHealth, uint8_t crippled = 0);
         void DamagePlayer(uint8_t playerId, float amount);
         void SetSessionMode(const SaveMode& mode);
         const SaveMode& SessionMode() const { return m_mode; }
@@ -453,6 +507,7 @@ namespace coop
         int Dragging(uint8_t dragger) const;
         bool TakeGameOver(net::GameOver& out);
         bool TakeTravel(Pose& out, uint8_t& leader);
+        void StayHere();
         void ForgetMyPlace();
         void SetNpcs(uint32_t space, std::vector<net::NpcState> npcs, std::vector<uint32_t> spaces = {});
         const std::map<uint32_t, RemoteNpc>& Npcs() const { return m_npcs; }
@@ -486,6 +541,48 @@ namespace coop
         {
             m_friendContainer.SettleWatched(hostRef, local);
         }
+        void ReportTake(uint32_t hostRef, uint32_t item, int32_t count)
+        {
+            if (m_role == Role::Friend && InGame() && hostRef && count > 0)
+                SendContainerChanges({net::ContainerChange{hostRef, 0, net::ItemCount{item, -count}}});
+        }
+        using HeardNote = coop::HeardNote;
+        void ShareMyNotes(const std::vector<uint32_t>& notes);
+        std::vector<HeardNote> TakeHeardNotes() { return std::move(m_heardNotes); }
+        bool GiveItems(uint8_t to, const std::vector<net::ItemCount>& items);
+        std::vector<TradeGift> TakeTradeGifts() { return std::move(m_tradeGifts); }
+        void ShareMyMarker(const net::MapMarker& m);
+        void SendItemGrab(uint32_t hostRef);
+        std::vector<uint32_t> TakeGrabsByOthers() { return std::move(m_grabsByOthers); }
+        std::vector<net::RefVars> TakeRefVars() { return std::move(m_refVars); }
+        std::vector<net::GlobalStates> TakeGlobals() { return std::move(m_globals); }
+        int HostDifficulty() const { return m_hostDifficulty; }
+        void SendDifficulty(uint8_t level);
+        void SendNpcSeat(const net::NpcSeat& m);
+        void SendRefOwner(uint32_t ref, uint32_t owner);
+        void SendWorldCommand(const net::WorldCommand& m);
+        void SendLeaving();
+        std::vector<uint8_t> TakeLeavings() { return std::move(m_leavings); }
+        void SendTerminal(const net::TerminalState& m);
+        std::vector<net::TerminalState> TakeTerminals() { return std::move(m_terminals); }
+        void SendQuestItems(const net::QuestItems& m);
+        std::vector<net::QuestItems> TakeQuestItems() { return std::move(m_questItems); }
+        std::vector<net::WorldCommand> TakeWorldCommands() { return std::move(m_worldCommands); }
+        std::vector<net::RefOwner> TakeRefOwners() { return std::move(m_refOwners); }
+        net::NpcSeat NpcSeatOf(uint32_t ref) const
+        {
+            auto it = m_npcSeats.find(ref);
+            return it == m_npcSeats.end() ? net::NpcSeat{ref} : it->second;
+        }
+        void SendGlobals(const std::vector<std::pair<uint32_t, float>>& values);
+        void SendRefVars(const net::RefVars& m);
+        void SendNpcPose(const net::NpcPose& pose, bool last);
+        void SendNpcLimbs(const net::NpcLimbs& l) const;
+        std::vector<net::NpcLimbs> TakeLimbReports() { return std::move(m_limbReports); }
+        std::vector<net::NpcPose> TakeNpcPoses() { return std::move(m_npcPoses); }
+        const net::MapMarker& MyMarker() const { return m_myMarker; }
+        const std::map<uint8_t, net::MapMarker>& Markers() const { return m_markers; }
+        uint32_t MarkerChanges() const { return m_markerChanges; }
         std::vector<net::ItemCount> TakeItemRefunds() { return std::move(m_refunds); }
         void SetWorldItems(const std::vector<net::ItemState>& items);
         std::vector<ItemTakeFrom> TakeItemTakes() { return std::move(m_itemTakes); }
@@ -497,6 +594,8 @@ namespace coop
         std::vector<ItemMoveFrom> TakeItemMoves() { return std::move(m_itemMoves); }
         void RefundItems(uint8_t playerId, const net::ItemCount& refund);
         ItemActions LookAtItems(const std::vector<LocalItem>& local, bool sameArea, uint32_t myPlace = 0);
+        uint32_t ItemHostRef(uint32_t ourRef) const { return m_role == Role::Host ? ourRef : m_friendItems.HostRefOf(ourRef); }
+        uint32_t ItemOurRef(uint32_t hostRef) const { return m_role == Role::Host ? hostRef : m_friendItems.OurCopyOf(hostRef); }
         void ItemMade(uint32_t hostRef, uint32_t ourRef) { m_friendItems.Made(hostRef, ourRef); }
         uint32_t OurItemOf(uint32_t hostRef) const { return m_friendItems.OurRefOf(hostRef); }
         uint32_t HostItemOf(uint32_t ourRef) const { return m_friendItems.HostRefOf(ourRef); }
@@ -504,6 +603,7 @@ namespace coop
         uint32_t Joins() const { return m_joins; }
         void SendRefEnables(const std::vector<net::RefEnable>& changes);
         std::vector<net::RefEnable> TakeRefEnables() { return std::move(m_refEnables); }
+        std::vector<net::RefEnable> TakeFriendEnables() { return std::move(m_friendEnables); }
         void SendObjectStates(const std::vector<net::ObjectState>& states);
         std::vector<net::ObjectState> TakeObjectStates() { return std::move(m_objectStates); }
         void SendObjectLows(const std::vector<net::ObjectLow>& lows);
@@ -534,10 +634,12 @@ namespace coop
         void AskTeleport(uint8_t mover, uint8_t target);
         std::vector<uint8_t> TakeTeleports() { return std::move(m_teleports); }
         std::vector<uint32_t> TakeTravelMarkers() { return std::move(m_travelMarkers); }
+        void ShareShownMarkers(const std::vector<uint32_t>& refs);
+        std::vector<uint32_t> TakeShownMarkers() { return std::move(m_shownMarkers); }
         void ShareProgressFor(uint8_t playerId, int32_t xp, int32_t karma);
         void SetMyConversation(bool talking, uint32_t npc);
         const TalkLock& Talk() const { return m_talk; }
-        bool MayTalk() const { return m_talk.MayTalk(m_myId); }
+        bool MayTalk(uint32_t npc) const { return m_talk.MayTalk(m_myId, npc); }
         void SendDialogueLine(const net::DialogueLine& line);
         void ShareSubtitle(net::Subtitle s);
         std::vector<net::Subtitle> TakeSubtitles() { return std::move(m_subtitles); }
@@ -561,6 +663,7 @@ namespace coop
         bool Frozen() const { return m_frozen && !m_expecting && !m_hasTravel; }
         uint8_t FrozenFor() const { return m_frozenFor; }
         void LoadedHostSave() { SendArrived(); }
+        void DontWaitForUs() { SendArrived(); }
         void ShareSave(const std::string& file, bool load);
         std::vector<net::SaveOrder> TakeSaveOrders() { return std::move(m_saveOrders); }
         void AskHostToSave(const std::string& ourSave);
@@ -634,6 +737,7 @@ namespace coop
         net::PeerId PeerOfPlayer(uint8_t playerId) const;
         bool IsPlayer(uint8_t id) const;
         void SendTalk(net::PeerId to);
+        void SendTalkOf(uint8_t player, net::PeerId to);
         void ExpectLoads(uint8_t except, uint32_t now);
         void UpdateFreeze(uint32_t now);
         void SendArrived();
@@ -654,6 +758,10 @@ namespace coop
         uint32_t m_looksChanges = 0;
         std::string m_myAnim;
         uint8_t m_myPartyPerks = 0;
+        net::MapMarker m_myMarker;
+        uint32_t m_markerChanges = 0;
+        void HeardMarker(const net::MapMarker& m);
+        void ForgetMarker(uint8_t player);
         std::vector<std::string> m_myModAnims;
         int32_t m_myXp = 0;
         uint32_t m_joins = 0;

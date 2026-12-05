@@ -5,6 +5,7 @@
 #include "coop/clock.h"
 #include "game/far_interior.h"
 #include "game/game.h"
+#include "game/quest_items.h"
 #include "game/npcs.h"
 #include "log.h"
 
@@ -17,6 +18,7 @@ namespace game
     namespace
     {
         constexpr uint32_t kLookMs = 250;
+        constexpr uint32_t kCapsId = 0x0000000F;
         constexpr uint32_t kMatchAfterCloseMs = 5000;
         constexpr int kBodiesALook = 3;
         constexpr int kBodyReadsALook = 8;
@@ -69,8 +71,37 @@ namespace game
             HostApply(coop);
         else
         {
+            for (const auto& [ours, item, count] : TakeBodyTakes())
+                if (m_bodyTakes.size() < 64)
+                    m_bodyTakes.push_back({ours, item, count, now});
+            for (auto it = m_bodyTakes.begin(); it != m_bodyTakes.end();)
+            {
+                uint32_t hostRef = npcs.HostRefOf(it->ours);
+                auto npc = hostRef ? coop.Npcs().find(hostRef) : coop.Npcs().end();
+                if (npc != coop.Npcs().end() && npc->second.dead)
+                {
+                    coop.ReportTake(hostRef, it->item, it->count);
+                    LOG_INFO("Containers: %d of quest item %08X a script took out of %08X here: taken out of the host's "
+                        "too", it->count, it->item, hostRef);
+                    it = m_bodyTakes.erase(it);
+                }
+                else if (now - it->since > 60000)
+                {
+                    LOG_INFO("Containers: quest item %08X taken out of %08X here: the host's didn't die within 60 s; "
+                        "not sent", it->item, it->ours);
+                    it = m_bodyTakes.erase(it);
+                }
+                else
+                    ++it;
+            }
             for (const net::ItemCount& r : coop.TakeItemRefunds())
             {
+                if (r.count < 0 && IsSharedQuestItem(r.item))
+                {
+                    LOG_DEBUG("Containers: %08X, a quest item, not taken back out of our inventory (quest items are "
+                        "everyone's)", r.item);
+                    continue;
+                }
                 ++m_refunds;
                 if (InventoryBusy(Player()))
                     CloseScreenForChange(nullptr);
@@ -102,7 +133,8 @@ namespace game
                 m_closedHeld = 0;
             if (openRef != m_openRef)
             {
-                if (TESObjectREFR* was = m_openRef ? LookupRef(m_openRef) : nullptr; was && IsLootable(was))
+                if (TESObjectREFR* was = m_openRef ? LookupRef(m_openRef) : nullptr; was && IsLootable(was) &&
+                    !IsTradeBox(m_openRef))
                 {
                     std::vector<net::ItemCount> items;
                     if (Read(was, items, m_readMs))
@@ -217,6 +249,8 @@ namespace game
                     ChangeItemNow(ref, taken);
                 }
                 refund.count = -(-want.count - take);
+                if (c.change.seq == 0)
+                    refund.count = 0;
             }
             else if (ok)
                 ChangeItemNow(ref, want);
@@ -229,6 +263,49 @@ namespace game
                 want.count < 0 ? "took" : "put", want.count < 0 ? -want.count : want.count, want.item,
                 want.count < 0 ? "from" : "into", c.change.ref, refund.count ? " (some given back)" : "");
             coop.ContainerChangeDone(c.playerId, c.change.ref, c.change.seq, refund);
+            if (!c.change.seq)
+                continue;
+            Buy& b = m_buys[{c.playerId, c.change.ref}];
+            b.at = GetTickCount();
+            b.seq = c.change.seq;
+            if (want.count < 0 && want.item != kCapsId)
+            {
+                b.taken += -want.count;
+                b.refused += -refund.count;
+            }
+            else if (want.count > 0 && want.item == kCapsId && ok)
+            {
+                b.capsIn += want.count;
+                b.caps = want;
+            }
+        }
+        for (auto it = m_buys.begin(); it != m_buys.end();)
+        {
+            Buy& b = it->second;
+            if (GetTickCount() - b.at > 3000)
+            {
+                it = m_buys.erase(it);
+                continue;
+            }
+            if (b.refused <= 0 || b.capsIn <= 0 || b.taken <= 0)
+            {
+                ++it;
+                continue;
+            }
+            int32_t back = static_cast<int32_t>(static_cast<int64_t>(b.capsIn) * b.refused / b.taken) - b.capsBack;
+            TESObjectREFR* chest = LookupRef(it->first.second);
+            if (back > 0 && chest)
+            {
+                net::ItemCount caps = b.caps;
+                caps.count = -back;
+                ChangeItemNow(chest, caps);
+                caps.count = back;
+                coop.ContainerChangeDone(it->first.first, it->first.second, b.seq, caps);
+                LOG_INFO("Containers: %s's purchase lost the race for %d of %d items; %d caps given back",
+                    coop.NameOf(it->first.first).c_str(), b.refused, b.taken, back);
+                b.capsBack += back;
+            }
+            ++it;
         }
         for (uint32_t id : bodies)
         {
@@ -352,6 +429,9 @@ namespace game
                 coop.WatchedSettled(hostRef, local);
             if (fixes.empty())
                 continue;
+            if (auto npc = coop.Npcs().find(hostRef); !box && npc != coop.Npcs().end())
+                EquipWeaponOnBody(body, npc->second.weapon);
+            RefreshLootPreview(body);
             ++given;
             ++m_bodiesGiven;
             LOG_DEBUG("Containers: %s %08X (the host's %08X) given what the host's holds (%zu kinds of items "

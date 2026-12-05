@@ -5,6 +5,7 @@
 #include "coop/coop.h"
 
 #include <cstdint>
+#include <map>
 #include <set>
 #include <vector>
 
@@ -19,6 +20,10 @@ namespace game
 
     private:
         void HostApply(coop::Coop& coop);
+        struct Buy { int32_t taken = 0, refused = 0, capsIn = 0, capsBack = 0; uint32_t seq = 0, at = 0; net::ItemCount caps; };
+        std::map<std::pair<uint8_t, uint32_t>, Buy> m_buys;
+        struct BodyTake { uint32_t ours = 0, item = 0; int32_t count = 0; uint32_t since = 0; };
+        std::vector<BodyTake> m_bodyTakes;
         void FriendLook(coop::Coop& coop, const Npcs& npcs, uint32_t now);
         void GiveBodies(coop::Coop& coop, const Npcs& npcs, uint32_t now);
         std::vector<uint32_t> m_bodyRefs;

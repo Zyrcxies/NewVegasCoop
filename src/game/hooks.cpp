@@ -86,6 +86,50 @@ namespace game
 
     namespace
     {
+        constexpr uintptr_t kClearFormCall = 0x0084855D;   // BGSSaveLoadGame::LoadGame -> ClearForm (returns to 848562)
+        constexpr uintptr_t kClearForm = 0x0084A880;
+        uintptr_t g_clearForm = 0;
+        int g_clearFormLogs = 0;
+
+        // the game's form map (NiTPointerMap: vtable, bucket count, buckets, item count; entries next/key/data): the
+        // entry that still points at a freed object is unlinked, as deleting the form would (its id is free again)
+        void ForgetGoneForm(const void* object)
+        {
+            struct Entry { Entry* next; uint32_t key; const void* data; };
+            struct Map { void* vtable; uint32_t buckets; Entry** table; uint32_t items; };
+            auto* map = *reinterpret_cast<Map**>(addr::kFormMap);
+            if (!map || !map->table)
+                return;
+            for (uint32_t b = 0; b < map->buckets; ++b)
+                for (Entry** link = &map->table[b]; *link;)
+                {
+                    if ((*link)->data == object)
+                    {
+                        LOG_INFO("Saves: form %08X unlisted (its object was already gone)", (*link)->key);
+                        *link = (*link)->next;
+                        --map->items;
+                        continue;
+                    }
+                    link = &(*link)->next;
+                }
+        }
+
+        void __fastcall ClearFormGuard(void* saveLoad, void*, TESForm* form)
+        {
+            uintptr_t table = form ? *reinterpret_cast<const uintptr_t*>(form) : 0;
+            bool valid = table >= 0x01000000 && table < 0x01300000;   // the game's own vtables
+            if (form && !valid && g_clearFormLogs < 40)
+            {
+                ++g_clearFormLogs;
+                LOG_INFO("Saves: loading replaces form %08X (type %u, vtable %08X): its object is already gone; left "
+                    "alone (the save's own form takes its place)", form->refID, form->typeID, static_cast<unsigned>(table));
+            }
+            if (form && valid)
+                reinterpret_cast<void(__thiscall*)(void*, TESForm*)>(g_clearForm)(saveLoad, form);
+            else if (form)
+                ForgetGoneForm(form);
+        }
+
         void __fastcall SkipTimeChange(void*, void*, float, bool) {}
     }
 
@@ -292,5 +336,44 @@ namespace game
             LOG_INFO("VATS: kill camera off in co-op (its mode was %u)", *killCam);
             *killCam = 0;
         }
+    }
+    namespace
+    {
+        constexpr uintptr_t kPackageRadiusCall = 0x0091C099;   // MiddleHighProcess::UpdatePackage -> the package's radius
+        constexpr uintptr_t kPackageRadius = 0x00676280;
+        uintptr_t g_packageRadius = 0;
+
+        uint32_t __fastcall PackageRadiusGuard(void* package, void*, void* actor)
+        {
+            return package ? reinterpret_cast<uint32_t(__thiscall*)(void*, void*)>(g_packageRadius)(package, actor) : 0;
+        }
+    }
+
+    bool InstallPackageGuard()
+    {
+        if (g_packageRadius)
+            return true;
+        uintptr_t was = HookCall(kPackageRadiusCall, reinterpret_cast<const void*>(&PackageRadiusGuard));
+        if (was && was != kPackageRadius)
+        {
+            HookCall(kPackageRadiusCall, reinterpret_cast<const void*>(was));
+            return false;
+        }
+        g_packageRadius = was;
+        return was != 0;
+    }
+
+    bool InstallLoadFormGuard()
+    {
+        if (g_clearForm)
+            return true;
+        uintptr_t was = HookCall(kClearFormCall, reinterpret_cast<const void*>(&ClearFormGuard));
+        if (was && was != kClearForm)
+        {
+            HookCall(kClearFormCall, reinterpret_cast<const void*>(was));
+            return false;
+        }
+        g_clearForm = was;
+        return was != 0;
     }
 }

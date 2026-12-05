@@ -2,7 +2,9 @@
 
 #include "log.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <chrono>
 #include <condition_variable>
 #include <cstdarg>
@@ -70,6 +72,45 @@ namespace
     }
 }
 
+namespace
+{
+    void KeepHistory(const char* folder, const char* path)
+    {
+        WIN32_FILE_ATTRIBUTE_DATA info;
+        if (!GetFileAttributesExA(path, GetFileExInfoStandard, &info) || (!info.nFileSizeLow && !info.nFileSizeHigh))
+            return;
+        FILETIME local;
+        SYSTEMTIME t;
+        FileTimeToLocalFileTime(&info.ftLastWriteTime, &local);
+        FileTimeToSystemTime(&local, &t);
+        std::string dir = std::string(folder) + "NVCoop Logs";
+        CreateDirectoryA(dir.c_str(), nullptr);
+        const char* name = std::strrchr(path, '\\');
+        name = name ? name + 1 : path;
+        std::string base(name, std::strlen(name) - 4);
+        char out[MAX_PATH];
+        std::snprintf(out, sizeof(out), "%s\\%s-%04u%02u%02u-%02u%02u%02u.log", dir.c_str(), base.c_str(), t.wYear,
+            t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+        CopyFileA(path, out, TRUE);
+        std::vector<std::string> logs;
+        WIN32_FIND_DATAA found;
+        HANDLE find = FindFirstFileA((dir + "\\NVCoop*.log").c_str(), &found);
+        if (find == INVALID_HANDLE_VALUE)
+            return;
+        do
+            logs.push_back(found.cFileName);
+        while (FindNextFileA(find, &found));
+        FindClose(find);
+        constexpr size_t kKeep = 40;
+        if (logs.size() <= kKeep)
+            return;
+        auto when = [](const std::string& s) { return s.size() >= 19 ? s.substr(s.size() - 19) : s; };
+        std::sort(logs.begin(), logs.end(), [&](const std::string& a, const std::string& b) { return when(a) < when(b); });
+        for (size_t i = 0; i + kKeep < logs.size(); ++i)
+            DeleteFileA((dir + "\\" + logs[i]).c_str());
+    }
+}
+
 void Log::Open(const char* folder)
 {
     {
@@ -80,6 +121,7 @@ void Log::Open(const char* folder)
             const char* suffix = i == 1 ? "" : (i == 2 ? "-2" : (i == 3 ? "-3" : "-4"));
             std::snprintf(path, sizeof(path), "%sNVCoop%s.log", folder, suffix);
             std::snprintf(previous, sizeof(previous), "%sNVCoop%s.previous.log", folder, suffix);
+            KeepHistory(folder, path);
             MoveFileExA(path, previous, MOVEFILE_REPLACE_EXISTING);
             g_file = _fsopen(path, "w", _SH_DENYWR);
             if (g_file)

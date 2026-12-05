@@ -1,6 +1,7 @@
 // New Vegas Co-op by Zyrcxies (https://github.com/Zyrcxies/NewVegasCoop). Reusing this code? See LICENSE: credit and the same license are required.
 
 #include "game/objects.h"
+#include "game/standins.h"
 
 #include "coop/clock.h"
 #include "coop/quests.h"
@@ -128,6 +129,49 @@ namespace game
                     if (!m_host.Health(id, ObjectHealth(r), ObjectFullHealth(r), IsDestroyed(r)))
                         ++m_full;
         }
+        for (const net::WorldCommand& w : TakeWorldCommands())
+            coop.SendWorldCommand(w);
+        for (const net::WorldCommand& w : coop.TakeWorldCommands())
+        {
+            TESObjectREFR* sender = (w.kind == net::WorldCommandKind::StartCombat ||
+                w.kind == net::WorldCommandKind::PlaceAtMe) && m_standIns ?
+                m_standIns->Character(static_cast<uint8_t>(w.d)) : nullptr;
+            bool done = net::FriendMaySend(w.kind) && RunWorldCommand(w, sender);
+            LOG_INFO("Scripted: a friend's scene command %u %08X -> %08X (%08X) %s", static_cast<unsigned>(w.kind),
+                w.a, w.b, static_cast<uint32_t>(w.c), !done ? "couldn't be done here" : net::HostPassesOn(w.kind) ?
+                "done here; friends' copies too" : "done here");
+            if (done && net::HostPassesOn(w.kind))
+                coop.SendWorldCommand(w);
+            if (done && (w.kind == net::WorldCommandKind::PlayGroup || w.kind == net::WorldCommandKind::SetDestroyed))
+                if (TESObjectREFR* r = LookupRef(w.a))
+                {
+                    bool kept = w.kind == net::WorldCommandKind::PlayGroup ?
+                        m_host.Played(w.a, IsDestroyed(r), static_cast<uint16_t>(w.c), w.d != 0) :
+                        m_host.Destroyed(w.a, w.c != 0);
+                    if (!kept)
+                        ++m_full;
+                }
+        }
+        bool someoneNew = false;
+        for (const auto& [id, remote] : coop.Remotes())
+            someoneNew |= m_worldSentTo.insert(id).second;
+        for (auto it = m_worldSentTo.begin(); it != m_worldSentTo.end();)
+            it = coop.Remotes().count(*it) ? std::next(it) : m_worldSentTo.erase(it);
+        if (someoneNew)
+        {
+            std::vector<net::WorldCommand> known = KnownWorldCommands();
+            for (const net::WorldCommand& w : known)
+                coop.SendWorldCommand(w);
+            if (!known.empty())
+                LOG_INFO("Scripted: a friend joined: the %zu world commands scripts ran so far sent", known.size());
+        }
+        for (const auto& [ref, owner] : TakeOwnerChanges())
+            if (Ours(coop, ref))
+            {
+                coop.SendRefOwner(ref, owner);
+                LOG_INFO("Objects: a script gave %08X to %s; sent to the friends", ref, owner ? "another owner" :
+                    "the player");
+            }
         for (const ObjectChange& c : TakeObjectChanges())
         {
             if (!Ours(coop, c.ref))
@@ -163,6 +207,17 @@ namespace game
     void Objects::Friend(coop::Coop& coop, uint32_t now)
     {
 
+        for (const net::WorldCommand& w : TakeFriendConversations())
+            coop.SendWorldCommand(w);
+        for (const net::WorldCommand& w : coop.TakeWorldCommands())
+            LOG_INFO("Scripted: the host's world command (kind %u, %08X %08X) %s", static_cast<unsigned>(w.kind), w.a, w.b,
+                RunWorldCommand(w) ? "done here too" : "couldn't be done here");
+        for (const net::RefOwner& o : coop.TakeRefOwners())
+            if (TESObjectREFR* r = LookupRef(o.ref))
+            {
+                SetOwner(r, o.owner);
+                LOG_INFO("Objects: %08X given to %s, as in the host's game", o.ref, o.owner ? "its owner" : "us");
+            }
         for (const net::ObjectState& s : coop.TakeObjectStates())
             if (Ours(coop, s.ref))
                 m_friend.Heard(s);

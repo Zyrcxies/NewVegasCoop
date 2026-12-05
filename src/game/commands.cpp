@@ -63,6 +63,7 @@ namespace game
         using Kind = net::PlayerCommandKind;
         bool g_mirroring = false;
         bool g_screenFromHost = false;
+        bool g_hostNearForSpawns = false;
         int g_inLine = 0;
         std::vector<net::PlayerCommand> g_playerCommands;
         std::set<const Script*> g_reportedScripts;
@@ -93,6 +94,19 @@ namespace game
             {"KillActor", Kind::AddItem, nullptr, true}, {"ShowMessage", Kind::AddItem, nullptr, false, true}};
 
         uint32_t FormIdOf(const TESForm* f) { return f ? f->refID : 0; }
+        std::vector<std::tuple<uint32_t, uint32_t, int32_t>> g_bodyTakes;
+        std::vector<uint32_t> g_friendKills;
+        constexpr uint32_t kQuestItemFlag = 0x400;
+
+        // the spell a MagicItem belongs to (MagicItemForm +0x18), checked against the form table
+        const TESForm* SpellOfMagicItem(const void* magicItem)
+        {
+            if (!magicItem)
+                return nullptr;
+            auto* f = reinterpret_cast<const TESForm*>(static_cast<const uint8_t*>(magicItem) - 0x18);
+            const TESForm* known = LookupForm(f->refID);
+            return known == f && f->typeID == kFormType_SpellItem ? f : nullptr;
+        }
 
         bool IsScreenOrControls(Kind k, const TESObjectREFR* on)
         {
@@ -188,8 +202,23 @@ namespace game
                 return !net::IsMadeWhilePlaying(c.form) && !net::IsMadeWhilePlaying(c.ref);
             }
             bool anyScript = IsScreenOrControls(w.kind, thisObj);
+            bool questGift = false;
+            if (g_mirroring && w.kind == Kind::AddItem && thisObj && thisObj == Player() && scriptObj &&
+                !g_ourScripts.count(scriptObj) && !g_inLine && scriptObj->info.type == Script::eType_Object)
+            {
+                UInt32 at = *opcodeOffsetPtr, count = 1, hide = 0;
+                float health = 1;
+                TESForm* item = nullptr;
+                bool read = std::strcmp(w.name, "AddItemHealthPercent") == 0 ?
+                    g_scripts->ExtractArgsEx(paramInfo, scriptData, &at, scriptObj, eventList, &item, &count, &health, &hide) :
+                    g_scripts->ExtractArgsEx(paramInfo, scriptData, &at, scriptObj, eventList, &item, &count, &hide);
+                questGift = read && item && (item->flags & kQuestItemFlag);
+                if (questGift)
+                    LOG_INFO("Scripted: object script %08X gave our player quest item %08X; friends get one too",
+                        scriptObj->refID, item->refID);
+            }
             if (!g_mirroring || !scriptObj || g_ourScripts.count(scriptObj) || g_playerCommands.size() >= 128 ||
-                (!anyScript && (g_inLine || !(scriptObj->info.type == Script::eType_Quest || scriptObj->refID == 0 ||
+                (!anyScript && !questGift && (g_inLine || !(scriptObj->info.type == Script::eType_Quest || scriptObj->refID == 0 ||
                     (scriptObj->refID >> 24) == 0xFF))))
                 return false;
             TESObjectREFR* player = Player();
@@ -234,11 +263,21 @@ namespace game
             case Kind::RemovePerk:
             case Kind::AddNote:
             case Kind::RemoveNote:
-            case Kind::CastOnSelf:
                 if (thisObj != player ||
                     !g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &form, &a))
                     return false;
                 c.form = FormIdOf(form);
+                break;
+            case Kind::CastOnSelf:
+                if (thisObj != player ||
+                    !g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &form, &a))
+                    return false;
+                // a magic item argument is the MagicItem inside the form (SpellItem +0x18): read the form instead
+                c.form = FormIdOf(SpellOfMagicItem(form));
+                if (!c.form)
+                    return false;
+                if (c.form == 0x001413D1)
+                    return false;
                 break;
             case Kind::AddImageSpaceModifier:
             case Kind::RemoveImageSpaceModifier:
@@ -295,10 +334,40 @@ namespace game
         constexpr uint32_t kOwnUseTalkerMs = 15000;
         TESObjectREFR* g_ownUseTalkNow = nullptr;
 
+        // a line typed in the console (open, 0x11DEA2E, and its script one made while playing, not a plugin's): the
+        // player's own, not a quest's
+        bool TypedInConsole(const Script* script)
+        {
+            return script && (script->refID == 0 || (script->refID >> 24) == 0xFF) && !g_ourScripts.count(script) &&
+                *reinterpret_cast<const uint8_t*>(0x011DEA2E) != 0;
+        }
+
         template <int I>
         bool WatchedCommand(COMMAND_ARGS)
         {
             const Watched& w = g_watched[I];
+            if (thisObj && thisObj == Player() && TypedInConsole(scriptObj))
+            {
+                static int s_logged = 0;
+                if (s_logged++ < 10)
+                    LOG_INFO("Scripted: %s typed in the console on our player: ours alone", w.name);
+                return w.original(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
+                    opcodeOffsetPtr);
+            }
+            if ((g_mirroring || g_screenFromHost) && w.kind == Kind::AddPerk && thisObj && thisObj == Player())
+            {
+                constexpr uint32_t kCompanionSuitePerk = 0x0015C571;
+                UInt32 offset = *opcodeOffsetPtr;
+                TESForm* perk = nullptr;
+                UInt32 rank = 0;
+                if (g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &perk, &rank) &&
+                    perk && perk->refID == kCompanionSuitePerk)
+                {
+                    LOG_INFO("Perks: Companion Suite (companions only) was being added to our player: refused");
+                    *result = 0;
+                    return true;
+                }
+            }
             coop::UseCommandFacts facts;
             facts.replaying = g_holdPlayerEffects != 0;
             facts.onOurPlayer = !w.popup && thisObj && thisObj == Player();
@@ -366,6 +435,9 @@ namespace game
             }
             if (g_watched[I].kill)
             {
+                if (g_screenFromHost && thisObj && thisObj != Player() && IsActor(thisObj) && !IsDead(thisObj) &&
+                    scriptObj && !g_ourScripts.count(scriptObj) && g_friendKills.size() < 32)
+                    g_friendKills.push_back(thisObj->refID);
                 if (thisObj && thisObj == Player() && scriptObj && !g_ourScripts.count(scriptObj))
                     g_scriptKill = true;
                 return g_watched[I].original(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
@@ -413,6 +485,24 @@ namespace game
                     c.ref);
                 *result = 0;
                 return true;
+            }
+            if (g_screenFromHost && g_watched[I].kind == Kind::RemoveItem && thisObj && thisObj != Player() &&
+                IsActor(thisObj) && scriptObj && !g_ourScripts.count(scriptObj) && g_bodyTakes.size() < 64)
+            {
+                UInt32 at = *opcodeOffsetPtr, count = 1, hide = 0;
+                TESForm* item = nullptr;
+                if (g_scripts->ExtractArgsEx(paramInfo, scriptData, &at, scriptObj, eventList, &item, &count, &hide) &&
+                    item && (item->flags & kQuestItemFlag))
+                {
+                    int have = ItemCount(thisObj, item);
+                    int took = static_cast<int>(count) < have ? static_cast<int>(count) : have;
+                    if (took > 0)
+                    {
+                        g_bodyTakes.emplace_back(thisObj->refID, item->refID, took);
+                        LOG_INFO("Scripted: script %08X took quest item %08X (%d) out of %08X here; the host's is told",
+                            scriptObj->refID, item->refID, took, thisObj->refID);
+                    }
+                }
             }
             bool noted = Note(g_watched[I], paramInfo, scriptData, thisObj, scriptObj, eventList, opcodeOffsetPtr, c);
             bool perk = noted && (c.kind == Kind::AddPerk || c.kind == Kind::RemovePerk);
@@ -473,28 +563,376 @@ namespace game
                 !IsActor(ref) && g_objectChanges.size() < kMaxPendingObjectChanges;
         }
 
+        std::vector<net::WorldCommand> g_friendObjectChanges;
+        bool FriendObject(TESObjectREFR* ref, Script* script)
+        {
+            return g_screenFromHost && ref && script && !g_ourScripts.count(script) && (ref->refID >> 24) != 0xFF &&
+                !IsActor(ref) && g_friendObjectChanges.size() < 32;
+        }
+
+        bool PlayedJustNow(uint32_t ref, uint32_t key)
+        {
+            static std::map<uint32_t, std::pair<uint32_t, uint32_t>> s_played;
+            uint32_t now = GetTickCount();
+            auto it = s_played.find(ref);
+            bool again = it != s_played.end() && it->second.first == key && now - it->second.second < 1000;
+            if (it == s_played.end() && s_played.size() > 512)
+                s_played.clear();
+            s_played[ref] = {key, now};
+            return again;
+        }
+
         bool PlayGroupWatched(COMMAND_ARGS)
         {
             UInt32 group = net::kNoAnimGroup, init = 0;
             bool read = false;
-            if (WatchedObject(thisObj, scriptObj))
+            bool friendObject = FriendObject(thisObj, scriptObj);
+            if (WatchedObject(thisObj, scriptObj) || friendObject)
             {
                 UInt32 offset = *opcodeOffsetPtr;
                 read = g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &group, &init);
             }
             bool done = g_playGroupOriginal(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
                 opcodeOffsetPtr);
-            if (read && group < net::kAnimGroupCount)
+            if (!read || group >= net::kAnimGroupCount || PlayedJustNow(thisObj->refID, group | (init ? 1u << 16 : 0)))
+                return done;
+            if (friendObject)
+            {
+                g_friendObjectChanges.push_back({net::WorldCommandKind::PlayGroup, thisObj->refID, thisObj->refID,
+                    static_cast<int32_t>(group), init ? 1 : 0});
+                LOG_INFO("Objects: script %08X played group %u on %08X here; the host plays it too",
+                    scriptObj->refID, group, thisObj->refID);
+            }
+            else
                 g_objectChanges.push_back({thisObj->refID, true, static_cast<uint16_t>(group), init != 0,
                     IsDestroyed(thisObj)});
+            return done;
+        }
+
+        std::vector<net::WorldCommand> g_worldCommands;
+        std::map<std::tuple<uint8_t, uint32_t, uint32_t>, std::tuple<uint8_t, int32_t, int32_t>> g_worldSent;
+        Cmd_Execute g_setEnemyOriginal = nullptr, g_setAllyOriginal = nullptr, g_addToListOriginal = nullptr;
+        bool WorldCommandWatched(Cmd_Execute original, net::WorldCommandKind kind, COMMAND_ARGS)
+        {
+            TESForm* a = nullptr;
+            TESForm* b = nullptr;
+            UInt32 c = 0, d = 0;
+            bool read = false;
+            if (g_mirroring && scriptObj && !g_ourScripts.count(scriptObj) && g_worldCommands.size() < 128)
+            {
+                UInt32 offset = *opcodeOffsetPtr;
+                read = kind == net::WorldCommandKind::AddFormToFormList ?
+                    g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &a, &b) :
+                    g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &a, &b, &c, &d);
+            }
+            bool done = original(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
+                opcodeOffsetPtr);
+            uint8_t group = kind == net::WorldCommandKind::AddFormToFormList ? 2 : 1;
+            auto key = std::make_tuple(group, a ? a->refID : 0u, b ? b->refID : 0u);
+            auto value = std::make_tuple(static_cast<uint8_t>(kind), static_cast<int32_t>(c), static_cast<int32_t>(d));
+            auto sent = read ? g_worldSent.find(key) : g_worldSent.end();
+            bool same = sent != g_worldSent.end() && sent->second == value;
+            if (read && a && b && !same && !net::IsMadeWhilePlaying(a->refID) && !net::IsMadeWhilePlaying(b->refID) &&
+                g_worldSent.size() < 4096)
+            {
+                g_worldSent[key] = value;
+                g_worldCommands.push_back({kind, a->refID, b->refID, static_cast<int32_t>(c), static_cast<int32_t>(d)});
+                LOG_INFO("Scripted: script %08X ran %s %08X %08X %u %u; friends run it too", scriptObj->refID,
+                    kind == net::WorldCommandKind::SetEnemy ? "SetEnemy" : kind == net::WorldCommandKind::SetAlly ?
+                    "SetAlly" : "AddFormToFormList", a->refID, b->refID, c, d);
+            }
+            return done;
+        }
+        bool SetEnemyWatched(COMMAND_ARGS)
+        {
+            return WorldCommandWatched(g_setEnemyOriginal, net::WorldCommandKind::SetEnemy, paramInfo, scriptData,
+                thisObj, containingObj, scriptObj, eventList, result, opcodeOffsetPtr);
+        }
+        bool SetAllyWatched(COMMAND_ARGS)
+        {
+            return WorldCommandWatched(g_setAllyOriginal, net::WorldCommandKind::SetAlly, paramInfo, scriptData, thisObj,
+                containingObj, scriptObj, eventList, result, opcodeOffsetPtr);
+        }
+        std::vector<net::WorldCommand> g_friendConversations;
+        bool SceneConversation(Cmd_Execute original, COMMAND_ARGS)
+        {
+            TESObjectREFR* target = nullptr;
+            TESForm* topic = nullptr;
+            TESObjectREFR* speakerAt = nullptr;
+            TESObjectREFR* targetAt = nullptr;
+            UInt32 headTrack = 0, move = 0;
+            bool watched = (g_mirroring || g_screenFromHost) && scriptObj && !g_ourScripts.count(scriptObj) && thisObj &&
+                thisObj != Player() && IsActor(thisObj) && (thisObj->refID >> 24) != 0xFF;
+            if (watched)
+            {
+                UInt32 offset = *opcodeOffsetPtr;
+                watched = g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &target, &topic,
+                    &speakerAt, &targetAt, &headTrack, &move) && target && target != Player() && IsActor(target) &&
+                    (target->refID >> 24) != 0xFF;
+            }
+            net::WorldCommand w{net::WorldCommandKind::StartConversation, thisObj ? thisObj->refID : 0u,
+                target ? target->refID : 0u, topic ? static_cast<int32_t>(topic->refID) : 0, 0};
+            static std::map<std::tuple<uint32_t, uint32_t, int32_t>, uint32_t> s_sentAt;
+            uint32_t now = GetTickCount();
+            bool repeat = false;
+            if (watched)
+            {
+                auto key = std::make_tuple(w.a, w.b, w.c);
+                auto it = s_sentAt.find(key);
+                repeat = it != s_sentAt.end() && now - it->second < 10000;
+                if (!repeat)
+                {
+                    if (s_sentAt.size() > 256)
+                        s_sentAt.clear();
+                    s_sentAt[key] = now;
+                }
+            }
+            if (watched && g_screenFromHost)
+            {
+                if (repeat)
+                {
+                    *result = 0;
+                    return true;
+                }
+                if (g_friendConversations.size() < 16)
+                    g_friendConversations.push_back(w);
+                LOG_INFO("Scripted: script %08X started a conversation %08X -> %08X (topic %08X); the host runs it",
+                    scriptObj->refID, w.a, w.b, static_cast<uint32_t>(w.c));
+                *result = 0;
+                return true;
+            }
+            bool done = original(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
+                opcodeOffsetPtr);
+            if (watched && !repeat && g_mirroring && g_worldCommands.size() < 128)
+            {
+                g_worldCommands.push_back(w);
+                LOG_INFO("Scripted: script %08X started a conversation %08X -> %08X (topic %08X); friends run it too",
+                    scriptObj->refID, w.a, w.b, static_cast<uint32_t>(w.c));
+            }
+            return done;
+        }
+
+        enum SceneCommand { kSceneSay, kSceneSayTo, kSceneAddPackage, kSceneEvaluate, kSceneCombat, kScenePlace,
+            kSceneRestrained, kSceneUnconscious, kSceneResurrect, kSceneCommands };
+        Cmd_Execute g_sceneOriginal[kSceneCommands] = {};
+        template <int K>
+        bool SceneCommandWatched(COMMAND_ARGS)
+        {
+            auto run = [&] {
+                return g_sceneOriginal[K](paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
+                    opcodeOffsetPtr);
+            };
+            if constexpr (K == kScenePlace)
+            {
+                if (!g_screenFromHost || !g_hostNearForSpawns || !scriptObj || g_ourScripts.count(scriptObj) ||
+                    !thisObj || (thisObj != Player() && (thisObj->refID >> 24) == 0xFF))
+                    return run();
+                UInt32 offset = *opcodeOffsetPtr;
+                TESForm* base = nullptr;
+                UInt32 count = 1, distance = 0, direction = 0;
+                bool read = g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &base, &count,
+                    &distance, &direction) && base && (base->typeID == kFormType_TESNPC ||
+                    base->typeID == kFormType_TESCreature || base->typeID == kFormType_TESLevCreature ||
+                    base->typeID == kFormType_TESLevCharacter) && count >= 1 && count <= 8;
+                bool done = run();
+                if (!read)
+                    return done;
+                net::WorldCommand w{net::WorldCommandKind::PlaceAtMe, thisObj == Player() ? net::kPlayerTarget :
+                    thisObj->refID, base->refID, static_cast<int32_t>(count), 0};
+                UInt32 made = 0;
+                std::memcpy(&made, result, sizeof(made));
+                if (TESObjectREFR* own = made ? LookupRef(made) : nullptr; own && (own->refID >> 24) == 0xFF)
+                    SetEnabled(own, false);
+                if (g_friendConversations.size() < 32)
+                    g_friendConversations.push_back(w);
+                LOG_INFO("Scripted: script %08X spawned %u of %08X at %08X here; ours switched off (%08X), the host "
+                    "places them", scriptObj->refID, count, base->refID, w.a, made);
+                return done;
+            }
+            else
+            {
+            if (!(g_mirroring || g_screenFromHost) || !scriptObj || g_ourScripts.count(scriptObj) || !thisObj ||
+                thisObj == Player() || !IsActor(thisObj) || (thisObj->refID >> 24) == 0xFF ||
+                (IsDead(thisObj) != (K == kSceneResurrect)))
+                return run();
+            if (g_mirroring && K != kSceneSay && K != kSceneSayTo)
+                return run();
+            net::WorldCommand w{};
+            w.a = thisObj->refID;
+            UInt32 offset = *opcodeOffsetPtr;
+            bool read = false;
+            if constexpr (K == kSceneSay)
+            {
+                TESForm* topic = nullptr;
+                UInt32 subtitles = 0, noTarget = 0;
+                TESObjectREFR* speaker = nullptr;
+                read = g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &topic, &subtitles,
+                    &speaker, &noTarget) && topic && !speaker;
+                w = {net::WorldCommandKind::Say, thisObj->refID, thisObj->refID,
+                    topic ? static_cast<int32_t>(topic->refID) : 0, static_cast<int32_t>(subtitles)};
+            }
+            else if constexpr (K == kSceneSayTo)
+            {
+                TESObjectREFR* target = nullptr;
+                TESForm* topic = nullptr;
+                UInt32 subtitles = 0, noTarget = 0;
+                read = g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &target, &topic,
+                    &subtitles, &noTarget) && target && topic && IsActor(target);
+                bool toUs = read && target == Player();
+                read = read && (toUs || (target->refID >> 24) != 0xFF);
+                w = {toUs ? net::WorldCommandKind::Say : net::WorldCommandKind::SayTo, thisObj->refID,
+                    toUs || !target ? thisObj->refID : target->refID, topic ? static_cast<int32_t>(topic->refID) : 0,
+                    static_cast<int32_t>(subtitles)};
+            }
+            else if constexpr (K == kSceneAddPackage)
+            {
+                TESForm* package = nullptr;
+                read = g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &package) &&
+                    package && package->typeID == kFormType_TESPackage;
+                if (read)
+                {
+                    // TESPackage: type +0x20 (15 dialogue), target +0x30 (TargetData: type +0, object +4); a force greet at the
+                    // player stays here
+                    auto* raw = reinterpret_cast<const uint8_t*>(package);
+                    uint8_t type = raw[0x20];
+                    auto* target = *reinterpret_cast<const uint8_t* const*>(raw + 0x30);
+                    bool atPlayer = target && target[0] == 0 &&
+                        *reinterpret_cast<const TESForm* const*>(target + 4) == Player();
+                    if (type == 15 || atPlayer)
+                    {
+                        LOG_INFO("Scripted: script %08X gave %08X package %08X (type %u%s): about our player, kept here",
+                            scriptObj->refID, thisObj->refID, package->refID, type, atPlayer ? ", at the player" : "");
+                        return run();
+                    }
+                }
+                w = {net::WorldCommandKind::AddScriptPackage, thisObj->refID, package ? package->refID : 0u, 0, 0};
+            }
+            else if constexpr (K == kSceneRestrained || K == kSceneUnconscious || K == kSceneResurrect)
+            {
+                UInt32 value = K == kSceneResurrect ? 0 : 1;
+                read = g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &value);
+                w = {K == kSceneRestrained ? net::WorldCommandKind::SetRestrained : K == kSceneUnconscious ?
+                    net::WorldCommandKind::SetUnconscious : net::WorldCommandKind::Resurrect, thisObj->refID,
+                    thisObj->refID, static_cast<int32_t>(value), 0};
+            }
+            else if constexpr (K == kSceneCombat)
+            {
+                TESObjectREFR* target = nullptr;
+                read = g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &target);
+                bool atUs = read && (!target || target == Player());
+                read = read && (atUs || (IsActor(target) && (target->refID >> 24) != 0xFF));
+                w = {net::WorldCommandKind::StartCombat, thisObj->refID, atUs || !target ? net::kPlayerTarget :
+                    target->refID, 0, 0};
+            }
+            else
+            {
+                read = true;
+                w = {net::WorldCommandKind::EvaluatePackage, thisObj->refID, thisObj->refID, 0, 0};
+            }
+            if (!read)
+                return run();
+            static std::map<std::tuple<uint8_t, uint32_t, uint32_t, int32_t>, uint32_t> s_sentAt;
+            uint32_t now = GetTickCount();
+            auto key = std::make_tuple(static_cast<uint8_t>(w.kind), w.a, w.b, w.c);
+            auto it = s_sentAt.find(key);
+            bool repeat = it != s_sentAt.end() && now - it->second < 10000;
+            if (!repeat)
+            {
+                if (s_sentAt.size() > 512)
+                    s_sentAt.clear();
+                s_sentAt[key] = now;
+            }
+            if (g_screenFromHost)
+            {
+                if (!repeat && g_friendConversations.size() < 32)
+                {
+                    g_friendConversations.push_back(w);
+                    LOG_INFO("Scripted: script %08X ran scene command %u on %08X (%08X, %08X); the host runs it",
+                        scriptObj->refID, static_cast<unsigned>(w.kind), w.a, w.b, static_cast<uint32_t>(w.c));
+                }
+                *result = 0;
+                return true;
+            }
+            bool done = run();
+            if (!repeat && g_worldCommands.size() < 128)
+            {
+                g_worldCommands.push_back(w);
+                LOG_DEBUG("Scripted: script %08X: %08X says topic %08X; friends' copies say it too", scriptObj->refID,
+                    w.a, static_cast<uint32_t>(w.c));
+            }
+            return done;
+            }
+        }
+
+        bool AddToListWatched(COMMAND_ARGS)
+        {
+            return WorldCommandWatched(g_addToListOriginal, net::WorldCommandKind::AddFormToFormList, paramInfo,
+                scriptData, thisObj, containingObj, scriptObj, eventList, result, opcodeOffsetPtr);
+        }
+
+        // SetScale: the host's goes to friends (and to those who join later), a friend's to the host
+        Cmd_Execute g_setScaleOriginal = nullptr;
+        bool SetScaleWatched(COMMAND_ARGS)
+        {
+            float scale = 0;
+            UInt32 offset = *opcodeOffsetPtr;
+            bool read = thisObj && thisObj != Player() && scriptObj && !g_ourScripts.count(scriptObj) &&
+                (thisObj->refID >> 24) != 0xFF &&
+                g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &scale);
+            bool done = g_setScaleOriginal(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
+                opcodeOffsetPtr);
+            if (!read || !(scale > 0) || scale > 10)
+                return done;
+            int32_t milli = static_cast<int32_t>(std::lround(scale * 1000.0f));
+            if (g_mirroring && g_worldCommands.size() < 128 && g_worldSent.size() < 4096)
+            {
+                auto key = std::make_tuple(static_cast<uint8_t>(3), thisObj->refID, thisObj->refID);
+                auto value = std::make_tuple(static_cast<uint8_t>(net::WorldCommandKind::SetScale), milli, 0);
+                if (g_worldSent[key] != value)
+                {
+                    g_worldSent[key] = value;
+                    g_worldCommands.push_back({net::WorldCommandKind::SetScale, thisObj->refID, thisObj->refID, milli, 0});
+                    LOG_INFO("Scripted: %08X set to scale %.2f; friends' too", thisObj->refID, milli / 1000.0f);
+                }
+            }
+            else if (g_screenFromHost && g_friendObjectChanges.size() < 32)
+            {
+                g_friendObjectChanges.push_back({net::WorldCommandKind::SetScale, thisObj->refID, thisObj->refID, milli,
+                    0});
+                LOG_INFO("Scripted: %08X set to scale %.2f here; the host's too", thisObj->refID, milli / 1000.0f);
+            }
+            return done;
+        }
+
+        Cmd_Execute g_setOwnershipOriginal = nullptr;
+        std::vector<std::pair<uint32_t, uint32_t>> g_ownerChanges;
+        bool SetOwnershipWatched(COMMAND_ARGS)
+        {
+            TESForm* owner = nullptr;
+            UInt32 offset = *opcodeOffsetPtr;
+            if (thisObj && g_watchObjects)
+                g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &owner);
+            bool done = g_setOwnershipOriginal(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList,
+                result, opcodeOffsetPtr);
+            if (thisObj && g_watchObjects && g_ownerChanges.size() < 64)
+                g_ownerChanges.push_back({thisObj->refID, !owner || owner == Player() || owner->refID == 7 ? 0u :
+                    owner->refID});
             return done;
         }
 
         bool SetDestroyedWatched(COMMAND_ARGS)
         {
             bool watched = WatchedObject(thisObj, scriptObj);
+            bool friendObject = FriendObject(thisObj, scriptObj);
             bool done = g_setDestroyedOriginal(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList,
                 result, opcodeOffsetPtr);
+            if (friendObject)
+            {
+                g_friendObjectChanges.push_back({net::WorldCommandKind::SetDestroyed, thisObj->refID, thisObj->refID,
+                    IsDestroyed(thisObj) ? 1 : 0, 0});
+                LOG_INFO("Objects: script %08X set %08X %s here; the host does too", scriptObj->refID, thisObj->refID,
+                    IsDestroyed(thisObj) ? "destroyed" : "not destroyed");
+            }
             if (watched)
                 g_objectChanges.push_back({thisObj->refID, false, net::kNoAnimGroup, false, IsDestroyed(thisObj)});
             return done;
@@ -522,6 +960,34 @@ namespace game
         play->execute = &PlayGroupWatched;
         g_setDestroyedOriginal = destroyed->execute;
         destroyed->execute = &SetDestroyedWatched;
+        if (auto* scale = const_cast<CommandInfo*>(g_cmdTable->GetByName("SetScale")); scale && scale->execute)
+        {
+            g_setScaleOriginal = scale->execute;
+            scale->execute = &SetScaleWatched;
+        }
+        if (auto* owner = const_cast<CommandInfo*>(g_cmdTable->GetByName("SetOwnership")); owner && owner->execute)
+        {
+            g_setOwnershipOriginal = owner->execute;
+            owner->execute = &SetOwnershipWatched;
+        }
+        struct { const char* name; Cmd_Execute* original; Cmd_Execute watched; } worldHooks[] = {
+            {"SetEnemy", &g_setEnemyOriginal, &SetEnemyWatched}, {"SetAlly", &g_setAllyOriginal, &SetAllyWatched},
+            {"AddFormToFormList", &g_addToListOriginal, &AddToListWatched},
+            {"Say", &g_sceneOriginal[kSceneSay], &SceneCommandWatched<kSceneSay>},
+            {"SayTo", &g_sceneOriginal[kSceneSayTo], &SceneCommandWatched<kSceneSayTo>},
+            {"AddScriptPackage", &g_sceneOriginal[kSceneAddPackage], &SceneCommandWatched<kSceneAddPackage>},
+            {"EvaluatePackage", &g_sceneOriginal[kSceneEvaluate], &SceneCommandWatched<kSceneEvaluate>},
+            {"StartCombat", &g_sceneOriginal[kSceneCombat], &SceneCommandWatched<kSceneCombat>},
+            {"PlaceAtMe", &g_sceneOriginal[kScenePlace], &SceneCommandWatched<kScenePlace>},
+            {"SetRestrained", &g_sceneOriginal[kSceneRestrained], &SceneCommandWatched<kSceneRestrained>},
+            {"SetUnconscious", &g_sceneOriginal[kSceneUnconscious], &SceneCommandWatched<kSceneUnconscious>},
+            {"Resurrect", &g_sceneOriginal[kSceneResurrect], &SceneCommandWatched<kSceneResurrect>}};
+        for (auto& h : worldHooks)
+            if (auto* info = const_cast<CommandInfo*>(g_cmdTable->GetByName(h.name)); info && info->execute && !*h.original)
+            {
+                *h.original = info->execute;
+                info->execute = h.watched;
+            }
         s_done = true;
         LOG_INFO("Objects: watching PlayGroup, SetDestroyed and RewardXP");
         return true;
@@ -534,6 +1000,45 @@ namespace game
             g_objectChanges.clear();
     }
 
+    std::vector<net::WorldCommand> KnownWorldCommands()
+    {
+        std::vector<net::WorldCommand> all;
+        for (const auto& [key, value] : g_worldSent)
+            all.push_back({static_cast<net::WorldCommandKind>(std::get<0>(value)), std::get<1>(key), std::get<2>(key),
+                std::get<1>(value), std::get<2>(value)});
+        return all;
+    }
+
+    std::vector<net::WorldCommand> TakeWorldCommands()
+    {
+        return std::move(g_worldCommands);
+    }
+
+    void SetHostNearForSpawns(bool hostNear) { g_hostNearForSpawns = hostNear; }
+
+    std::vector<net::WorldCommand> TakeFriendConversations()
+    {
+        std::vector<net::WorldCommand> all = std::move(g_friendConversations);
+        all.insert(all.end(), g_friendObjectChanges.begin(), g_friendObjectChanges.end());
+        g_friendObjectChanges.clear();
+        return all;
+    }
+
+    std::vector<uint32_t> TakeFriendKills()
+    {
+        return std::move(g_friendKills);
+    }
+
+    std::vector<std::tuple<uint32_t, uint32_t, int32_t>> TakeBodyTakes()
+    {
+        return std::move(g_bodyTakes);
+    }
+
+    std::vector<std::pair<uint32_t, uint32_t>> TakeOwnerChanges()
+    {
+        return std::move(g_ownerChanges);
+    }
+
     std::vector<ObjectChange> TakeObjectChanges()
     {
         return std::move(g_objectChanges);
@@ -542,6 +1047,15 @@ namespace game
     bool IsDestroyed(const TESObjectREFR* ref)
     {
         return ref && (ref->flags & layout::kRefDestroyed) != 0;
+    }
+
+    void SetScaleOf(TESObjectREFR* ref, float scale)
+    {
+        static Script* s_setScale = nullptr;
+        if (!s_setScale && ref)
+            s_setScale = Compile("set scale", "float fScale\nBegin Function {fScale}\n  SetScale fScale\nEnd\n");
+        if (s_setScale && ref)
+            g_scripts->CallFunctionAlt(s_setScale, ref, 1, FloatArg(scale));
     }
 
     void SetDestroyedFlag(TESObjectREFR* ref, bool destroyed)
@@ -575,6 +1089,22 @@ namespace game
         if (it == g_playGroupScripts.end())
             it = g_playGroupScripts.emplace(key, Compile("play group", std::string("Begin Function {}\n  PlayGroup ") +
                 name + (init ? " 1" : " 0") + "\nEnd\n")).first;
+        if (!it->second)
+            return false;
+        g_scripts->CallFunctionAlt(it->second, ref, 0);
+        return true;
+    }
+
+    bool PlayLayerGroup(TESObjectREFR* ref, uint16_t group)
+    {
+        static std::map<uint16_t, Script*> s_scripts;
+        const char* name = PlayableGroupName(group);
+        if (!ref || !name)
+            return false;
+        auto it = s_scripts.find(group);
+        if (it == s_scripts.end())
+            it = s_scripts.emplace(group, Compile("play layer group", std::string("Begin Function {}\n  PlayGroupAlt ") +
+                name + " 1\nEnd\n")).first;
         if (!it->second)
             return false;
         g_scripts->CallFunctionAlt(it->second, ref, 0);
@@ -651,6 +1181,7 @@ namespace game
         int g_scriptActivating = 0;
         std::vector<uint32_t> g_activations;
         constexpr size_t kMaxPendingActivations = 16;
+        std::vector<uint32_t> g_standInUses;
         Cmd_Execute g_activateOriginal = nullptr;
         Cmd_Execute g_moveToOriginal = nullptr;
         Script* g_activateAs = nullptr;
@@ -684,7 +1215,13 @@ namespace game
         }
 
         bool LockedAgainstPlayer(TESObjectREFR* ref);
+        bool DoorTripEnding();
+    }
 
+    bool LeavingThroughDoor() { return DoorTripEnding(); }
+
+    namespace
+    {
         bool DoorTripEnding()
         {
             TESObjectREFR* player = Player();
@@ -715,6 +1252,12 @@ namespace game
             auto* ref = args ? static_cast<TESObjectREFR*>(args[0]) : nullptr;
             auto* who = args ? static_cast<TESObjectREFR*>(args[1]) : nullptr;
             NoteDoorUse(ref, who);
+            if (ref && who && who == Player() && IsStandIn(ref) && !g_holdPlayerEffects)
+            {
+                if (g_standInUses.size() < kMaxPendingActivations)
+                    g_standInUses.push_back(ref->refID);
+                return;
+            }
             if (!g_keepActivations || g_scriptActivating || g_holdPlayerEffects || !ref || !who || who != Player() ||
                 (ref->refID >> 24) == 0xFF || !(IsActivator(ref) || ScriptedContainerOrDoor(ref)) ||
                 LockedAgainstPlayer(ref))
@@ -775,8 +1318,7 @@ namespace game
                 return run();
             coop::QuestCommandFacts f;
             f.friendGame = true;
-            f.objectScript = scriptObj->info.type == Script::eType_Object && scriptObj->refID != 0 &&
-                (scriptObj->refID >> 24) != 0xFF;
+            f.objectScript = scriptObj->info.type != Script::eType_Quest;
             f.oursOrLine = g_ourScripts.count(scriptObj) || g_inLine;
             if (!f.objectScript || f.oursOrLine)
                 return run();
@@ -911,8 +1453,8 @@ namespace game
                     return true;
                 }
             }
-            return g_startConversationOriginal(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList,
-                result, opcodeOffsetPtr);
+            return SceneConversation(g_startConversationOriginal, paramInfo, scriptData, thisObj, containingObj, scriptObj,
+                eventList, result, opcodeOffsetPtr);
         }
 
         struct MenuCommand
@@ -1112,6 +1654,11 @@ namespace game
         return false;
     }
 
+    std::vector<uint32_t> TakeStandInUses()
+    {
+        return std::move(g_standInUses);
+    }
+
     std::vector<uint32_t> TakeActivations()
     {
         g_ownUseRef = nullptr;
@@ -1283,6 +1830,11 @@ namespace game
         case Kind::AddItem:
             if (!form || !IsItem(c.form) || c.n[0] < 1)
                 return false;
+            if ((form->flags & kQuestItemFlag) && ItemCount(player, form) > 0)
+            {
+                LOG_INFO("Scripted: quest item %08X from the host's game: we have it already", c.form);
+                return true;
+            }
             WhenInventoryFree(player, [id = c.form, a = n(0), b = n(1)](TESObjectREFR* me) {
                 if (TESForm* item = LookupForm(id))
                     g_scripts->CallFunctionAlt(g_pcAddItem, me, 3, item, a, b);
@@ -1399,5 +1951,86 @@ namespace game
             return true;
         }
         return false;
+    }
+
+    namespace
+    {
+        std::set<const void*> g_ghostScripts;
+        std::set<const void*> g_ghostForms;
+        bool g_ghostScriptsRead = false;
+
+        struct ListNode { void* data; ListNode* next; };
+
+        void ReadGhostScripts()
+        {
+            g_ghostScriptsRead = true;
+            auto* cmd = g_cmdTable ? g_cmdTable->GetByName("SetGhost") : nullptr;
+            auto* handler = *reinterpret_cast<const uint8_t* const*>(addr::kDataHandler);
+            if (!cmd || !handler)
+            {
+                LOG_WARN("Ghosts: couldn't read the game's scripts; left ghosts are not repaired");
+                return;
+            }
+            uint16_t op = static_cast<uint16_t>(cmd->opcode);
+            const auto* node = reinterpret_cast<const ListNode*>(handler + 0xC8);   // DataHandler::scriptList
+            size_t scripts = 0;
+            for (; node; node = node->next)
+            {
+                const uint8_t* script = static_cast<const uint8_t*>(node->data);
+                if (!script)
+                    continue;
+                ++scripts;
+                uint32_t length = At<uint32_t>(script, 0x20);
+                const uint8_t* data = At<const uint8_t*>(script, 0x30);
+                bool uses = false;
+                for (uint32_t i = 0; data && length < 0x100000 && i + 1 < length && !uses; ++i)
+                    uses = data[i] == (op & 0xFF) && data[i + 1] == (op >> 8);
+                if (!uses)
+                    continue;
+                g_ghostScripts.insert(script);
+                for (const auto* ref = reinterpret_cast<const ListNode*>(script + 0x44); ref; ref = ref->next)
+                    if (ref->data)
+                        if (const void* form = At<const void*>(ref->data, 0x08))
+                            g_ghostForms.insert(form);
+            }
+            LOG_INFO("Ghosts: %zu of %zu game scripts can make NPCs ghosts (%zu forms named); others' ghosts get repaired",
+                g_ghostScripts.size(), scripts, g_ghostForms.size());
+        }
+
+        bool GameMayGhost(TESObjectREFR* ref)
+        {
+            if (g_ghostForms.count(ref) || g_ghostForms.count(ref->baseForm))
+                return true;
+            using GetByTypeFn = const void*(__thiscall*)(const void* list, uint8_t type);
+            const void* extra = reinterpret_cast<GetByTypeFn>(addr::kExtraListGetByType)(&ref->extraDataList, 0x0B);
+            const void* script = extra ? At<const void*>(extra, 0x0C) : nullptr;   // ExtraScript::script
+            return script && g_ghostScripts.count(script);
+        }
+    }
+
+    int RepairLeftGhosts(const std::vector<TESObjectREFR*>& actors)
+    {
+        if (!g_ghostScriptsRead)
+            ReadGhostScripts();
+        if (g_ghostScripts.empty() && g_ghostForms.empty())
+            return 0;
+        using GetByTypeFn = const void*(__thiscall*)(const void* list, uint8_t type);
+        int repaired = 0;
+        for (TESObjectREFR* a : actors)
+        {
+            if (!IsActor(a) || a == Player() || IsDead(a))
+                continue;
+            const void* ghost = reinterpret_cast<GetByTypeFn>(addr::kExtraListGetByType)(&a->extraDataList,
+                layout::kExtraGhost);
+            if (!ghost || !At<uint8_t>(ghost, 0x0C) || GameMayGhost(a))
+                continue;
+            static std::set<uint32_t> s_repaired;
+            if (!s_repaired.insert(RefId(a)).second)
+                continue;
+            SetGhost(a, false);
+            ++repaired;
+            LOG_INFO("Ghosts: %s (%08X) was left a ghost (shots went through it); solid again", Name(a), RefId(a));
+        }
+        return repaired;
     }
 }
