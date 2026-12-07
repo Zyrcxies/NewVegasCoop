@@ -128,7 +128,8 @@
                 LOG_WARN("A heal from %s: item %08X not found", giver.c_str(), heal.item);
                 continue;
             }
-            float fix = coop::HealCorrection(heal.item, heal.medicine, heal.fastMetabolism, myMedicine, myFast);
+            float fix = coop::HealCorrection(heal.item, heal.medicine, heal.fastMetabolism, myMedicine, myFast,
+                game::BalanceOn());
             g_healFix += fix;
             g_healFixAt = now + kHealFixDelayMs;
             LOG_INFO("%s gave us a %s (health %.0f / %.0f): its effect by our Medicine %d%s, then %+.0f for theirs "

@@ -48,8 +48,11 @@ namespace net
     public:
         enum class Kind { Reliable, Unreliable, Barrier };
 
-        explicit LagQueue(FakeLag lag, uint32_t seed = 1) : m_lag(lag), m_rng(seed)
+        explicit LagQueue(FakeLag lag, uint32_t seed = 1) : m_rng(seed) { SetLag(lag); }
+
+        void SetLag(FakeLag lag)
         {
+            m_lag = lag;
             if (m_lag.lossPercent > 100)
                 m_lag.lossPercent = 100;
         }

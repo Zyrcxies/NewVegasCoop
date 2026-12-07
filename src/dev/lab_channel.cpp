@@ -7,7 +7,10 @@
 #include <windows.h>
 #include <sddl.h>
 
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace dev
@@ -34,6 +37,8 @@ namespace dev
             sa = {sizeof(sa), sd, FALSE};
             return true;
         }
+
+        std::atomic<LabChannel*> g_watcher{nullptr};
 
         bool HasControlCharacters(const std::string& line)
         {
@@ -74,6 +79,14 @@ namespace dev
         m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         m_stopping = false;
         m_hasCommand = m_hasReply = false;
+        {
+            std::lock_guard lock(m_watchMutex);
+            m_watchStop = false;
+        }
+        LabChannel* none = nullptr;
+        if (g_watcher.compare_exchange_strong(none, this))
+            Log::SetLineHook(&LabChannel::OnLogLine);
+        Watch(true);
         m_thread = std::thread(&LabChannel::Run, this);
         return true;
     }
@@ -87,8 +100,17 @@ namespace dev
             m_stopping = true;
         }
         m_answered.notify_all();
+        {
+            std::lock_guard lock(m_watchMutex);
+            m_watchStop = true;
+        }
+        m_logged.notify_all();
         SetEvent(m_stopEvent);
         m_thread.join();
+        Watch(false);
+        LabChannel* self = this;
+        if (g_watcher.compare_exchange_strong(self, nullptr))
+            Log::SetLineHook(nullptr);
         CloseHandle(m_pipe);
         CloseHandle(m_ioEvent);
         CloseHandle(m_stopEvent);
@@ -145,6 +167,86 @@ namespace dev
         }
         m_hasReply = false;
         return std::move(m_reply);
+    }
+
+    void LabChannel::OnLogLine(const char* message)
+    {
+        LabChannel* lab = g_watcher;
+        if (!lab || std::strncmp(message, "Lab: ", 5) == 0)
+            return;
+        {
+            std::lock_guard lock(lab->m_watchMutex);
+            if (!lab->m_watching)
+                return;
+            if (lab->m_lines.size() >= kMaxWatchedLines)
+                lab->m_lines.erase(lab->m_lines.begin(), lab->m_lines.begin() + kMaxWatchedLines / 2);
+            lab->m_lines.emplace_back(message);
+        }
+        lab->m_logged.notify_all();
+    }
+
+    void LabChannel::Watch(bool on)
+    {
+        std::lock_guard lock(m_watchMutex);
+        m_watching = on;
+        m_lines.clear();
+    }
+
+    std::string LabChannel::WaitFor(const std::string& line)
+    {
+        const char* p = line.c_str() + 8;
+        while (*p == ' ')
+            ++p;
+        std::string text;
+        if (*p == '"')
+        {
+            const char* end = std::strchr(p + 1, '"');
+            if (!end)
+                return "waitfor \"<text>\" <timeout ms>: no closing quote";
+            text.assign(p + 1, end);
+            p = end + 1;
+        }
+        else
+        {
+            const char* end = std::strchr(p, ' ');
+            text.assign(p, end ? end : p + std::strlen(p));
+            p += text.size();
+        }
+        while (*p == ' ')
+            ++p;
+        char* rest = nullptr;
+        unsigned long timeout = *p ? std::strtoul(p, &rest, 10) : kLabReplyWaitMs;
+        if (text.empty() || (*p && (*rest || !timeout)))
+            return "waitfor \"<text>\" <timeout ms>: no text, or the timeout isn't a number";
+        if (timeout > kMaxWaitForMs)
+            timeout = kMaxWaitForMs;
+        LOG_INFO("Lab: waitfor \"%s\" (up to %lu ms)", text.c_str(), timeout);
+        auto start = std::chrono::steady_clock::now();
+        std::string found;
+        bool stopped = false;
+        {
+            std::unique_lock lock(m_watchMutex);
+            size_t looked = 0;
+            auto check = [&] {
+                if (looked > m_lines.size())
+                    looked = 0;
+                for (; looked < m_lines.size() && found.empty(); ++looked)
+                    if (m_lines[looked].find(text) != std::string::npos)
+                        found = m_lines[looked];
+                return !found.empty() || m_watchStop;
+            };
+            m_logged.wait_for(lock, std::chrono::milliseconds(timeout), check);
+            stopped = m_watchStop;
+        }
+        long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        if (found.empty())
+        {
+            LOG_INFO("Lab: waitfor timed out after %lld ms", ms);
+            return stopped ? "stopping" : "timed out after " + std::to_string(ms) + " ms waiting for \"" + text + "\"";
+        }
+        LOG_INFO("Lab: waitfor found after %lld ms", ms);
+        return "found after " + std::to_string(ms) + " ms: " + found;
     }
 
     bool LabChannel::WaitIo(void* overlapped)
@@ -223,8 +325,12 @@ namespace dev
                     }
                     if (!line.empty() && line.back() == '\r')
                         line.pop_back();
+                    bool waitFor = line.compare(0, 8, "waitfor ") == 0;
+                    if (!waitFor)
+                        Watch(true);
                     std::string answer = line.size() > kMaxLabLine ? "refused: line too long" :
-                        HasControlCharacters(line) ? "refused: control characters" : Ask(line);
+                        HasControlCharacters(line) ? "refused: control characters" :
+                        waitFor ? WaitFor(line) : Ask(line);
                     open = !stopping() && WriteLine(answer, &ov);
                 }
                 if (open && pending.size() > kMaxLabLine)

@@ -193,9 +193,22 @@ namespace net
 
     uint32_t Session::RoundTripMs(PeerId peer) const
     {
+        uint32_t fakePing;
+        {
+            std::lock_guard lock(m_lagMutex);
+            fakePing = m_lag.pingMs;
+        }
         std::lock_guard lock(m_rttMutex);
         auto it = m_rtt.find(peer);
-        return it == m_rtt.end() ? 0 : it->second + m_lag.pingMs;
+        return it == m_rtt.end() ? 0 : it->second + fakePing;
+    }
+
+    void Session::SetFakeLag(const FakeLag& lag)
+    {
+        std::lock_guard lock(m_lagMutex);
+        m_lag = lag;
+        m_lagChanged = true;
+        m_lagChangedFlag = true;
     }
 
     void Session::Push(Event e)
@@ -222,11 +235,18 @@ namespace net
 
         using OutQueue = LagQueue<Command>;
         using InQueue = LagQueue<Event>;
-        OutQueue outQueue(m_lag, GetTickCount());
-        InQueue inQueue(m_lag, GetTickCount() + 1);
-        if (m_lag.On())
-            LOG_WARN("Fake lag on: ping %u ms, jitter %u ms, %u%% lost", m_lag.pingMs, m_lag.jitterMs,
-                m_lag.lossPercent);
+        FakeLag lag;
+        {
+            std::lock_guard lock(m_lagMutex);
+            lag = m_lag;
+            m_lagChanged = false;
+            m_lagChangedFlag = false;
+        }
+        OutQueue outQueue(lag, GetTickCount());
+        InQueue inQueue(lag, GetTickCount() + 1);
+        if (lag.On())
+            LOG_WARN("Fake lag on: ping %u ms, jitter %u ms, %u%% lost", lag.pingMs, lag.jitterMs, lag.lossPercent);
+        auto queued = [&] { return lag.On() || outQueue.Size() || inQueue.Size(); };
         auto send = [&](Command& c)
         {
             auto it = peers.find(c.peer);
@@ -244,7 +264,7 @@ namespace net
         };
         auto push = [&](Event e, InQueue::Kind kind)
         {
-            if (m_lag.On())
+            if (queued())
                 inQueue.Push(GetTickCount64(), kind, std::move(e));
             else
                 Push(std::move(e));
@@ -252,6 +272,20 @@ namespace net
 
         while (!m_stop)
         {
+            if (m_lagChangedFlag)
+            {
+                std::lock_guard lock(m_lagMutex);
+                if (m_lagChanged)
+                {
+                    lag = m_lag;
+                    outQueue.SetLag(lag);
+                    inQueue.SetLag(lag);
+                    LOG_WARN("Fake lag now: ping %u ms, jitter %u ms, %u%% lost%s", lag.pingMs, lag.jitterMs,
+                        lag.lossPercent, lag.On() ? "" : " (off)");
+                }
+                m_lagChanged = false;
+                m_lagChangedFlag = false;
+            }
             std::deque<Command> commands;
             {
                 std::lock_guard lock(m_commandsMutex);
@@ -259,7 +293,7 @@ namespace net
             }
             for (auto& c : commands)
             {
-                if (!m_lag.On())
+                if (!queued())
                     send(c);
                 else
                     outQueue.Push(GetTickCount64(), c.kind == Command::Kind::Disconnect ? OutQueue::Kind::Barrier

@@ -2357,7 +2357,8 @@ namespace coop
             m_modReport = text;
             if (!unsendable.empty())
                 m_modReport += "\nThe game's own files differ (" + unsendable +
-                    "): check them in Steam (the game's Properties, Installed Files, Verify).";
+                    "): everyone needs the same game language and patches (in Steam: the game's Properties, Language, "
+                    "and Installed Files, Verify).";
             if (!ttw.empty())
                 m_modReport += "\nTale of Two Wastelands' files differ (" + ttw + "): install the same TTW version as "
                     "the host (its installer makes them from your own Fallout 3).";

@@ -12,6 +12,8 @@ namespace Log
     void Flush();
     const char* FilePath();
     void Write(LogLevel level, const char* fmt, ...);
+    using LineHook = void (*)(const char* message);
+    void SetLineHook(LineHook hook);
 }
 
 #define LOG_DEBUG(...) Log::Write(LogLevel::Debug, __VA_ARGS__)

@@ -21,6 +21,7 @@ namespace coop
     {
         std::vector<std::string> missing;
         std::vector<std::string> different;
+        std::vector<std::string> differentHow;
         std::vector<std::string> extra;
         bool orderDiffers = false;
         size_t orderAt = 0;

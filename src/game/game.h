@@ -185,6 +185,7 @@ namespace game
 
     bool IsActor(const TESObjectREFR* ref);
     void NearbyActors(std::vector<TESObjectREFR*>& out);
+    std::vector<uint32_t> StopFightsWithNoTarget(int& fighting, int& forced, const std::vector<uint32_t>& noOne);
     const char* Name(const TESObjectREFR* ref);
     struct BaseInfo
     {
@@ -193,6 +194,8 @@ namespace game
     };
     BaseInfo DescribeBase(TESObjectREFR* ref);
     TESObjectREFR* PlaceActor(uint32_t baseId);
+    bool TakesFromLevelledList(uint32_t baseId);
+    uint32_t LevelledBaseFor(uint32_t baseId, uint32_t rolledId);
     bool Is3DLoaded(TESObjectREFR* ref);
     float Health(TESObjectREFR* ref);
     int PlayerLevel();
@@ -283,6 +286,7 @@ namespace game
     void CancelChat();
     bool KeyDown(int key);
     bool ApplyBalance(const coop::Balance* balance);
+    bool BalanceOn();
     int QuestStage(uint32_t quest);
     bool LeaveTutorial();
     void RemoveTutorialFades();

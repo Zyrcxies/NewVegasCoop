@@ -130,11 +130,11 @@ namespace game
             uint32_t ref = RefId(actor);
             coop::Pose at;
             uint32_t base = 0;
+            BaseInfo b = DescribeBase(actor);
             if (net::IsMadeWhilePlaying(ref))
-            {
-                BaseInfo b = DescribeBase(actor);
                 base = b.leveledBase ? b.leveledBase : b.base;
-            }
+            else if (b.leveledBase && !net::IsMadeWhilePlaying(b.leveledBase))
+                base = b.leveledBase;
             if (actor == Player() || standIns.IsStandIn(actor) || !net::IsSharedRef(ref) || !IsEnabled(actor) ||
                 (net::IsMadeWhilePlaying(ref) && (!base || net::IsMadeWhilePlaying(base))))
             {
@@ -1051,7 +1051,20 @@ namespace game
         if (m_made.size() >= coop::kMaxNpcs || !coop::IsDue(now, m_nextMakeAt))
             return nullptr;
         m_nextMakeAt = now + kMakeEveryMs;
-        uint32_t from = coop::MakeCopyFrom(npc.base, npc.rolled);
+        constexpr bool kBuildLevelledCopies = false;
+        coop::CopyRecipe recipe = coop::MakeCopyFrom(npc.base, npc.rolled,
+            kBuildLevelledCopies && TakesFromLevelledList(npc.base));
+        uint32_t from = recipe.from;
+        if (recipe.withRoll)
+        {
+            from = LevelledBaseFor(recipe.from, recipe.withRoll);
+            if (!from)
+            {
+                LOG_WARN("NPCs: couldn't build %08X with the host's roll %08X; making the copy of the roll alone",
+                    recipe.from, recipe.withRoll);
+                from = recipe.withRoll;
+            }
+        }
         TESObjectREFR* actor = TakeParked(from);
         bool reused = actor != nullptr;
         if (!actor)

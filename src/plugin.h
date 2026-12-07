@@ -102,6 +102,8 @@ void LoadOurMatch();
 void LoadOwnSaves();
 void SaveOwnSaves();
 bool MayLoad(const std::string& save);
+void LoadAtNextFrame(const std::string& save);
+void StartQueuedLoad();
 extern std::string g_expectedLoad, g_savedForHost, g_pendingLinkedSave, g_checkingSave;
 
 void SetDowned(bool down, uint32_t now);

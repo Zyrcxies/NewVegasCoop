@@ -18,6 +18,7 @@ namespace game::addr
     constexpr uintptr_t kFormMap = 0x011C54C0;
     constexpr uintptr_t kFormHeapFree = 0x00401030;
     constexpr uintptr_t kFormHeapAllocate = 0x00401000;
+    constexpr uintptr_t kBuildLevelledBase = 0x0047D130;
     constexpr uintptr_t kActorSetWeaponOut = 0x008A6840;
     constexpr uintptr_t kMobileObjectJump = 0x00930640;
     constexpr int kActorReloadSlot = 0x3E8 / 4;
@@ -82,6 +83,7 @@ namespace game::addr
     constexpr uintptr_t kTerminalRunEntryCalls[2] = {0x00758160, 0x0075819A};
     constexpr uintptr_t kComputersMenu = 0x011D9334;
     constexpr uintptr_t kRefActivate = 0x00573170;
+    constexpr uintptr_t kCombatTakeFromContainerCall = 0x009CAA4F;
     constexpr uintptr_t kTopicInfoGetResultScript = 0x0061EB60;
     constexpr uintptr_t kDialogMenu = 0x011D9510;
     constexpr uintptr_t kShowSubtitle = 0x00705210;
@@ -191,6 +193,9 @@ namespace game::process
     constexpr uint32_t kGetAnimDataOffset = 0x1B8;
     constexpr uint32_t kLevel = 0x28;
     constexpr uint32_t kFadeState = 0x3E8;
+    constexpr uint32_t kVtblCombatController = 0x428;
+    constexpr uint32_t kCombatTarget = 0xC0;
+    constexpr uint32_t kCombatStopping = 0x125;
     constexpr uint32_t kFadeTeleportOut = 4;
     constexpr uint32_t kCachedValues = 0x2C;
     constexpr uint32_t kCachedWalkSpeed = 0x38;

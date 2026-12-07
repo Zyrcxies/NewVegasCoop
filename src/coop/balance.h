@@ -10,8 +10,6 @@ namespace coop
     {
         float damageToPlayers = 2.0f;
         float damageByPlayers = 1.25f;
-        int stimpakPerSecond = 2, stimpakSeconds = 10;
-        int superStimpakPerSecond = 10, superStimpakSeconds = 4;
         float carryWeightBase = 75;
         float headshotMult = 1.5f, limbMult = 0.85f;
         int mediumArmorDR = 10, heavyArmorDR = 20;
@@ -25,6 +23,24 @@ namespace coop
         int takeCoverAtLeast = 75;
         float coverSearchMult = 1.5f;
         int sideStepChance = 75;
+    };
+
+    struct HealEffect
+    {
+        uint32_t item;
+        int index;
+        int gameHealth, gameSeconds;
+        int health, seconds;
+    };
+    inline constexpr HealEffect kHealEffects[] = {
+        {0x00015169, 0, 5, 6, 4, 5},
+        {0x00015169, 1, 6, 6, 5, 5},
+        {0x00015169, 2, 30, 0, 20, 0},
+        {0x00015169, 3, 36, 0, 24, 0},
+        {0x000CCEF2, 0, 20, 3, 10, 4},
+        {0x000CCEF2, 1, 24, 3, 12, 4},
+        {0x000CCEF2, 3, 60, 0, 40, 0},
+        {0x000CCEF2, 4, 72, 0, 48, 0},
     };
 
     inline uint8_t ScarceChanceNone(uint8_t chanceNone, float kept)

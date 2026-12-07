@@ -32,7 +32,7 @@ namespace net
 
         bool StartHost(uint16_t port, size_t maxPeers);
         bool StartClient(const std::string& address, uint16_t port);
-        void SetFakeLag(const FakeLag& lag) { m_lag = lag; }
+        void SetFakeLag(const FakeLag& lag);
         void Stop() override;
         bool Running() const override { return m_thread.joinable(); }
 
@@ -55,7 +55,10 @@ namespace net
 
         _ENetHost* m_host = nullptr;
         bool m_isHost = false;
+        mutable std::mutex m_lagMutex;
         FakeLag m_lag;
+        bool m_lagChanged = false;
+        std::atomic<bool> m_lagChangedFlag{false};
         std::thread m_thread;
         std::atomic<bool> m_stop{false};
 

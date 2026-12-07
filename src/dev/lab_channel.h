@@ -7,11 +7,14 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace dev
 {
     constexpr size_t kMaxLabLine = 1000;
     constexpr uint32_t kLabReplyWaitMs = 30000;
+    constexpr uint32_t kMaxWaitForMs = 600000;
+    constexpr size_t kMaxWatchedLines = 4000;
 
     class LabChannel
     {
@@ -33,6 +36,9 @@ namespace dev
         bool WaitIo(void* overlapped);
         bool WriteLine(const std::string& text, void* overlapped);
         std::string Ask(const std::string& line);
+        std::string WaitFor(const std::string& line);
+        void Watch(bool on);
+        static void OnLogLine(const char* message);
 
         void* m_pipe = nullptr;
         void* m_ioEvent = nullptr;
@@ -49,5 +55,11 @@ namespace dev
         bool m_hasReply = false;
         uint32_t m_replyId = 0;
         std::string m_reply;
+
+        std::mutex m_watchMutex;
+        std::condition_variable m_logged;
+        bool m_watching = false;
+        std::vector<std::string> m_lines;
+        bool m_watchStop = false;
     };
 }

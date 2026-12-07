@@ -32,11 +32,26 @@ namespace coop
             return s.size() >= end.size() && s.compare(s.size() - end.size(), end.size(), end) == 0;
         }
 
+        std::string ByteCount(uint64_t n)
+        {
+            std::string digits = std::to_string(n), text;
+            for (size_t i = 0; i < digits.size(); ++i)
+                text += (i && (digits.size() - i) % 3 == 0 ? "," : "") + digits.substr(i, 1);
+            return text + (n == 1 ? " byte" : " bytes");
+        }
+
+        std::string HowDifferent(const ModFile& host, const ModFile& mine)
+        {
+            if (host.size != mine.size)
+                return "the host's is " + ByteCount(host.size) + ", yours " + ByteCount(mine.size);
+            return "same size, other contents";
+        }
+
         std::string Key(const ModFile& f) { return std::to_string(static_cast<int>(f.kind)) + Lower(f.name); }
 
         bool SameFile(const ModFile& a, const ModFile& b)
         {
-            if (a.kind == ModKind::Archive && IsMadeFromOwnGame(a.name))
+            if (a.kind == ModKind::Archive && !a.hashed && !b.hashed)
                 return true;
             return a.size == b.size && (!a.hashed || !b.hashed || a.hash == b.hash);
         }
@@ -78,7 +93,7 @@ namespace coop
             uint8_t kind = static_cast<uint8_t>(f.kind), hashed = f.hashed ? 1 : 0;
             h.Add(&kind, 1);
             h.Add(name.c_str(), name.size() + 1);
-            if (f.kind == ModKind::Archive && IsMadeFromOwnGame(f.name))
+            if (f.kind == ModKind::Archive && !f.hashed)
                 continue;
             h.Add(&f.size, sizeof(f.size));
             h.Add(&hashed, 1);
@@ -104,7 +119,11 @@ namespace coop
             if (it == mineByKey.end())
                 (dll ? d.missingDlls : d.missing).push_back(f.name);
             else if (!SameFile(f, *it->second))
+            {
                 (dll ? d.differentDlls : d.different).push_back(f.name);
+                if (!dll)
+                    d.differentHow.push_back(HowDifferent(f, *it->second));
+            }
             pluginsDiffer |= f.kind == ModKind::Plugin && it == mineByKey.end();
         }
         for (const ModFile& f : mine)
@@ -154,7 +173,12 @@ namespace coop
         if (!d.missing.empty())
             text += "\nMissing: " + list(d.missing);
         if (!d.different.empty())
-            text += "\nDifferent version: " + list(d.different);
+        {
+            std::vector<std::string> how;
+            for (size_t i = 0; i < d.different.size(); ++i)
+                how.push_back(d.different[i] + (i < d.differentHow.size() ? " (" + d.differentHow[i] + ")" : ""));
+            text += "\nDifferent version: " + list(how);
+        }
         if (!d.extra.empty())
             text += "\nNot in " + whose + " game (turn off): " + list(d.extra);
         if (d.orderDiffers && d.orderAt)
@@ -162,6 +186,8 @@ namespace coop
                 d.orderHost + " there, yours " + d.orderMine + ".";
         else if (d.orderDiffers)
             text += "\nThe load order is different.";
+        if (d.orderDiffers)
+            text += " (The game orders plugins by their files' dates, not by plugins.txt.)";
         if (!d.missingDlls.empty())
             text += "\nxNVSE plugins to install by hand: " + list(d.missingDlls);
         if (!d.differentDlls.empty())
@@ -174,8 +200,9 @@ namespace coop
         std::vector<std::string> lines;
         for (const std::string& n : d.missing)
             lines.push_back("missing: " + n);
-        for (const std::string& n : d.different)
-            lines.push_back("different version: " + n);
+        for (size_t i = 0; i < d.different.size(); ++i)
+            lines.push_back("different version: " + d.different[i] +
+                (i < d.differentHow.size() ? " (" + d.differentHow[i] + ")" : ""));
         for (const std::string& n : d.extra)
             lines.push_back("not in the host's game: " + n);
         if (d.orderDiffers && d.orderAt)
@@ -227,8 +254,8 @@ namespace coop
 
         bool HashFile(const std::string& path, std::vector<uint8_t>& buffer, net::Hash& out)
         {
-            HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
             if (h == INVALID_HANDLE_VALUE)
                 return false;
             Sha256 sha;
@@ -269,10 +296,28 @@ namespace coop
         }
 
         using HashCache = std::map<std::string, net::Hash>;
-        std::string CacheKey(const ModFile& f, const FileInfo& info)
+        std::string CacheKey(const ModFile& f, const FileInfo& info, const std::string& stamp)
         {
             return std::to_string(static_cast<int>(f.kind)) + "\t" + Lower(f.name) + "\t" + std::to_string(info.size) +
-                "\t" + std::to_string(info.time);
+                "\t" + std::to_string(info.time) + "\t" + stamp;
+        }
+
+        std::string ChangeStamp(const std::string& path)
+        {
+            HANDLE h = CreateFileA(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (h == INVALID_HANDLE_VALUE)
+                return "";
+            FILE_BASIC_INFO basic{};
+            BY_HANDLE_FILE_INFORMATION id{};
+            std::string stamp;
+            if (GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic)))
+                stamp += std::to_string(basic.ChangeTime.QuadPart);
+            if (GetFileInformationByHandle(h, &id))
+                stamp += "-" + std::to_string(id.dwVolumeSerialNumber) + "-" +
+                    std::to_string((uint64_t(id.nFileIndexHigh) << 32) | id.nFileIndexLow);
+            CloseHandle(h);
+            return stamp;
         }
 
         HashCache ReadCache(const std::string& file)
@@ -361,7 +406,7 @@ namespace coop
             FileInfo info;
             if (!f.hashed || !Stat(paths[i], info))
                 continue;
-            std::string key = CacheKey(f, info);
+            std::string key = CacheKey(f, info, ChangeStamp(paths[i]));
             if (auto it = cache.find(key); it != cache.end())
                 f.hash = it->second;
             else

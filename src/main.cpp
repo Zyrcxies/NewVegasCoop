@@ -16,6 +16,7 @@
 #include "coop/reinforcements.h"
 #include "coop/balance.h"
 #include "coop/steer.h"
+#include "coop/rtm_ini.h"
 #include "speech.h"
 #include "display.h"
 #include "voice_out.h"
@@ -31,6 +32,8 @@
 #include "game/addresses.h"
 #include "game/far_cells.h"
 #include "game/far_interior.h"
+#include "game/npc_takes.h"
+#include "coop/container_guard.h"
 #include "game/game.h"
 #include "game/escape_menu.h"
 #include "game/level_up.h"
@@ -64,6 +67,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <future>
 #include <map>
 #include <set>
@@ -212,24 +216,95 @@ namespace
         return true;
     }
 
+    std::vector<std::string> g_pausingKeys;
+    bool g_rtmAsk = false;
+    bool g_rtmAsked = false;
+    bool g_rtmFixed = false;
+    constexpr int kRtmQuestion = 0;
+
+    std::string RtmIniPath() { return PluginFolder() + "RealTimeMenus.ini"; }
+
+    bool ReadWholeFile(const std::string& path, std::string& text)
+    {
+        std::ifstream in(path, std::ios::binary);
+        if (!in)
+            return false;
+        text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        return !in.bad();
+    }
+
     void CheckRealTimeMenus()
     {
-        const std::string ini = PluginFolder() + "RealTimeMenus.ini";
-        const char* kIni = ini.c_str();
-        const char* kKeys[] = {"bPauseContainers", "bPauseBarter", "bPauseServiceRepair", "bPauseRecipeMenu",
-            "bPauseLockPickMenu", "bPauseComputerMenu", "bPauseCompanionWheel", "bPausePipBoy", "bPauseDialogue",
-            "bPauseVATS"};
+        std::string text;
+        g_pausingKeys = ReadWholeFile(RtmIniPath(), text) ? coop::RtmPausingMenus(text) :
+            std::vector<std::string>{};
         g_pausingMenus.clear();
-        for (const char* key : kKeys)
+        for (const std::string& key : g_pausingKeys)
+            g_pausingMenus += (g_pausingMenus.empty() ? "" : ", ") + key;
+        g_rtmAsk = !g_pausingMenus.empty() && g_config.mode != Config::Mode::Off;
+        if (g_rtmAsk)
+            LOG_WARN("Real Time Menus pauses menus co-op needs running (%s): set them to 0 in RealTimeMenus.ini "
+                "(the main menu offers to)", g_pausingMenus.c_str());
+        else if (g_pausingMenus.empty())
+            LOG_INFO("Real Time Menus: every menu keeps the game running");
+    }
+
+    void FixRealTimeMenus()
+    {
+        const std::string path = RtmIniPath();
+        std::string text;
+        if (!ReadWholeFile(path, text))
         {
-            char value[16] = {};
-            GetPrivateProfileStringA("Menus", key, "0", value, sizeof(value), kIni);
-            if (value[0] != '0')
-                g_pausingMenus += std::string(g_pausingMenus.empty() ? "" : ", ") + key;
+            LOG_ERROR("Real Time Menus: couldn't read RealTimeMenus.ini to fix it");
+            game::ShowMessage("Co-op couldn't open Real Time Menus' settings. Set " + g_pausingMenus + " to 0 in "
+                "Fallout New Vegas\\Data\\NVSE\\Plugins\\RealTimeMenus.ini, then restart the game.");
+            return;
         }
-        if (!g_pausingMenus.empty())
-            LOG_WARN("Real Time Menus pauses menus co-op needs running (%s): set them to 0 in %s",
-                g_pausingMenus.c_str(), kIni);
+        const bool backedUp = CopyFileA(path.c_str(), (path + ".before-nvcoop").c_str(), TRUE) != 0;
+        const DWORD copyError = backedUp ? 0 : GetLastError();
+        if (!backedUp && copyError != ERROR_FILE_EXISTS)
+            LOG_WARN("Real Time Menus: couldn't keep a copy of RealTimeMenus.ini (error %lu)", copyError);
+        const std::string fixed = coop::RtmTurnOffPausing(text);
+        {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out.write(fixed.data(), static_cast<std::streamsize>(fixed.size()));
+        }
+        std::string check;
+        if (!ReadWholeFile(path, check) || check != fixed || !coop::RtmPausingMenus(check).empty())
+        {
+            LOG_ERROR("Real Time Menus: writing RealTimeMenus.ini failed");
+            game::ShowMessage("Co-op couldn't change Real Time Menus' settings. Set " + g_pausingMenus + " to 0 in "
+                "Fallout New Vegas\\Data\\NVSE\\Plugins\\RealTimeMenus.ini, then restart the game.");
+            return;
+        }
+        g_rtmFixed = true;
+        LOG_INFO("Real Time Menus: set %s to 0 in RealTimeMenus.ini (old one: RealTimeMenus.ini.before-nvcoop%s); "
+            "takes effect on the next start", g_pausingMenus.c_str(), backedUp ? "" : ", kept earlier");
+        game::ShowMessage("Done. Restart the game for it to take effect.");
+    }
+
+    void AskRealTimeMenus()
+    {
+        if (g_rtmAsk && !g_worldLoaded && game::MainMenuMade() && !game::QuestionOpen())
+        {
+            g_rtmAsk = false;
+            const std::string menus = coop::RtmMenusInWords(g_pausingKeys);
+            g_rtmAsked = game::AskChoice("Real Time Menus is set to pause the game in " + menus + ". Co-op needs the "
+                "game to keep running there. Turn that off? (It changes Data\\NVSE\\Plugins\\RealTimeMenus.ini, "
+                "keeps a copy of the old one, and works after a restart.)", {"Fix it for me", "Not now"},
+                kRtmQuestion);
+            LOG_INFO("Main menu: asked to turn off Real Time Menus' pausing (%s)", menus.c_str());
+        }
+        if (!g_rtmAsked)
+            return;
+        const int choice = game::TakeChoice(kRtmQuestion);
+        if (choice == -1)
+            return;
+        g_rtmAsked = false;
+        if (choice == 0)
+            FixRealTimeMenus();
+        else
+            LOG_INFO("Main menu: Real Time Menus left as it is (%s)", choice == 1 ? "not now" : "box never shown");
     }
 
     std::future<coop::ModList> g_modScan;
@@ -568,6 +643,7 @@ namespace
 
     void MainMenuClicks()
     {
+        AskRealTimeMenus();
         if (g_warnNoLargeAddress && !g_worldLoaded && game::MainMenuMade() && !game::QuestionOpen())
         {
             g_warnNoLargeAddress = false;
@@ -836,7 +912,8 @@ namespace
             return;
         }
         if (!g_pausingMenus.empty())
-            game::Notify("Co-op: Real Time Menus still pauses some menus (see NVCoop.log)");
+            game::Notify(g_rtmFixed ? "Co-op: restart the game so Real Time Menus stops pausing menus" :
+                "Co-op: Real Time Menus still pauses some menus (see NVCoop.log)");
         {
             bool esp = false;
             for (const std::string& mod : game::LoadedMods())
@@ -882,7 +959,7 @@ namespace
         size_t hashed = 0;
         for (const net::ModFile& f : mods)
             hashed += f.hashed;
-        LOG_INFO("Mods: %zu files (%zu fingerprinted; the base game's by size)", mods.size(), hashed);
+        LOG_INFO("Mods: %zu files (%zu fingerprinted; the base game's plugins by size, its archives by name)", mods.size(), hashed);
         g_coop.SetMods(std::move(mods));
         g_coop.SetQuestMods(coop::WithStoryMods(g_config.hostQuestMods, game::LoadOrder()));
         g_coop.SetAutoApprove(g_config.autoApproveJoins);
@@ -965,6 +1042,29 @@ namespace
         StartCoop();
     }
 
+    void StopFightsWithNoOne(const std::vector<uint32_t>& leftover)
+    {
+        if (g_coop.GetRole() == coop::Role::None)
+            return;
+        int fighting = 0, forced = 0;
+        std::vector<uint32_t> stopped = game::StopFightsWithNoTarget(fighting, forced, leftover);
+        if (stopped.empty())
+        {
+            LOG_DEBUG("Load: %d nearby actors fighting, all with someone to fight", fighting);
+            return;
+        }
+        std::string ids;
+        for (size_t i = 0; i < stopped.size() && i < 8; ++i)
+        {
+            char id[12];
+            snprintf(id, sizeof(id), i ? " %08X" : "%08X", stopped[i]);
+            ids += id;
+        }
+        LOG_INFO("Load: stopped %zu fight(s) that came back with no one to fight (%s%s; %d fighting in all; %d needed "
+            "their stop flag set directly)", stopped.size(), ids.c_str(), stopped.size() > 8 ? " ..." : "", fighting,
+            forced);
+    }
+
     void OnWorldLoaded()
     {
         g_partyWatch.Rebaseline(GetTickCount());
@@ -1028,6 +1128,7 @@ namespace
         }
         game::CheckMoverMap();
         std::vector<uint32_t> leftover = game::SavedMadeCharacters();
+        StopFightsWithNoOne(leftover);
         size_t removed = 0;
         for (uint32_t id : leftover)
         {
@@ -1678,6 +1779,32 @@ namespace
             return "empty line";
         if (_stricmp(line.c_str(), "status") == 0)
             return LabStatus();
+        if (_strnicmp(line.c_str(), "coop fakelag ", 13) == 0)
+        {
+            std::string args = line.substr(13);
+            net::FakeLag lag;
+            if (args.find(',') != std::string::npos)
+            {
+                if (!net::ParseFakeLag(args.c_str(), lag))
+                    return "coop fakelag <ping ms>,<jitter ms>,<lost %>: not that";
+            }
+            else if (_stricmp(args.c_str(), "off") != 0)
+            {
+                unsigned ping = 0, lost = 0;
+                char extra = 0;
+                int got = sscanf_s(args.c_str(), "%u %u %c", &ping, &lost, &extra, 1u);
+                char text[48];
+                std::snprintf(text, sizeof(text), "%u,0,%u", ping, lost);
+                if (got < 1 || got > 2 || std::strspn(args.c_str(), "0123456789 ") != args.size() ||
+                    !net::ParseFakeLag(text, lag))
+                    return "coop fakelag <ping ms> [lost %] (ping up to 10000, lost up to 100), or coop fakelag off";
+            }
+            g_coop.GetSession().SetFakeLag(lag);
+            char said[96];
+            std::snprintf(said, sizeof(said), "fake lag: ping %u ms, %u%% lost%s", lag.pingMs, lag.lossPercent,
+                lag.On() ? "" : " (off)");
+            return said;
+        }
         if (line.compare(0, 11, "killcopies ") == 0 && g_coop.GetRole() == coop::Role::Friend)
         {
             int wanted = std::atoi(line.c_str() + 11);
@@ -1695,17 +1822,22 @@ namespace
         }
         if (line.compare(0, 10, "friendhit ") == 0 && g_coop.GetRole() == coop::Role::Friend)
         {
+            char* rest = nullptr;
+            float damage = static_cast<float>(std::strtod(line.c_str() + 10, &rest));
+            while (rest && *rest == ' ')
+                ++rest;
+            std::string name = rest && *rest ? rest : "Powder Ganger";
             std::vector<TESObjectREFR*> actors;
             game::NearbyActors(actors);
             TESObjectREFR* nearest = nullptr;
             for (TESObjectREFR* a : actors)
-                if (a != game::Player() && !game::IsDead(a) && std::strstr(game::Name(a), "Powder Ganger") &&
+                if (a != game::Player() && !game::IsDead(a) && std::strstr(game::Name(a), name.c_str()) &&
                     (!nearest || game::DistanceToPlayer(a) < game::DistanceToPlayer(nearest)))
                     nearest = a;
             uint32_t hostRef = nearest ? g_npcs.HostRefOf(game::RefId(nearest)) : 0;
             if (!hostRef)
-                return "no Powder Ganger copy near us";
-            g_coop.ReportHit(hostRef, static_cast<float>(std::atof(line.c_str() + 10)));
+                return "no " + name + " copy near us";
+            g_coop.ReportHit(hostRef, damage);
             char out[64];
             std::snprintf(out, sizeof(out), "hit the host's %08X", hostRef);
             return out;
@@ -1750,6 +1882,18 @@ namespace
             g_coop.AnswerModFix(line == "modfix yes");
             StartedFixing();
             return "answered";
+        }
+        if (line == "rtmfix yes" || line == "rtmfix no")
+        {
+            if (!g_rtmAsked)
+                return "no Real Time Menus question open";
+            g_rtmAsked = false;
+            game::DropQuestion(kRtmQuestion);
+            if (line == "rtmfix yes")
+                FixRealTimeMenus();
+            else
+                LOG_INFO("Main menu: Real Time Menus left as it is (not now)");
+            return g_rtmFixed ? "fixed" : "not fixed";
         }
         if (line == "approve yes" || line == "approve no")
         {
@@ -2041,6 +2185,7 @@ namespace
 
     void EveryFrame()
     {
+        StartQueuedLoad();
         WatchHitches();
         if (g_lab.Running())
             RunLabLines();
@@ -2182,6 +2327,16 @@ namespace
             game::Notify("Co-op: asking the host to let you in...", 5);
         g_partClock.Done(kPartMenus);
         if (!g_worldLoaded)
+            return;
+        static bool s_deathHold = false;
+        int lifeState = game::LifeState(game::Player());
+        if (coop::DeathLoadMayCome(lifeState) != s_deathHold)
+        {
+            s_deathHold = !s_deathHold;
+            LOG_INFO(s_deathHold ? "Death: our player is dying or dead (life state %d); our world work waits for the "
+                "game's load" : "Death: over (life state %d); our world work goes on", lifeState);
+        }
+        if (s_deathHold)
             return;
 
         uint32_t now = GetTickCount();
@@ -2415,6 +2570,12 @@ namespace
         g_doors.Update(g_coop, now);
         g_mines.Update(g_coop, g_standIns, now);
         g_partClock.Done(kPartDoors);
+        {
+            TESObjectREFR* open = game::OpenContainer();
+            game::SetContainersInUse(coop::ContainersInUse(open ? game::RefId(open) : 0,
+                g_coop.GetRole() == coop::Role::Host ? g_coop.ViewedContainers() : std::vector<uint32_t>{},
+                coop::ContainerGuard::kMax));
+        }
         g_containers.Update(g_coop, now, g_npcs);
         g_partClock.Done(kPartContainers);
         g_items.Update(g_coop, now);
@@ -2584,6 +2745,7 @@ namespace
             g_terminals.Install(g_coop, g_progress);
             game::InstallFarCellGuard();
             game::InstallFarInteriorGuard();
+            game::InstallNpcTakeGuard();
             if (!game::InstallDetectionNearFriends())
                 LOG_WARN("Detection: the game's code isn't as expected; NPCs near a friend far away won't notice them");
             if (game::InstallAllyDetectionSkip())

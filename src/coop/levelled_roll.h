@@ -15,5 +15,17 @@ namespace coop
         return hostRoll == ourRoll ? RollMatch::Same : RollMatch::Different;
     }
 
-    inline uint32_t MakeCopyFrom(uint32_t base, uint32_t hostRoll) { return hostRoll ? hostRoll : base; }
+    struct CopyRecipe
+    {
+        uint32_t from = 0;
+        uint32_t withRoll = 0;
+    };
+    inline CopyRecipe MakeCopyFrom(uint32_t base, uint32_t hostRoll, bool baseTakesFromList)
+    {
+        if (!hostRoll)
+            return {base, 0};
+        if (base && baseTakesFromList)
+            return {base, hostRoll};
+        return {hostRoll, 0};
+    }
 }

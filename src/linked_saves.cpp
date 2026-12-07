@@ -152,6 +152,8 @@
         game::RunConsoleLine(("load \"" + ours + "\"").c_str());
     }
 
+    std::string g_loadNextFrame;
+
     std::string g_savedForHost;
 
     void FollowHostSaves(uint32_t now)
@@ -177,7 +179,7 @@
             LOG_INFO("Saves: the host is loading \"%s\"; loading ours, \"%s\"", order.name.c_str(), name.c_str());
             g_expectedLoad = name;
             g_expectLoadUntil = now + 3000;
-            game::RunConsoleLine(("load \"" + name + "\"").c_str());
+            LoadAtNextFrame(name);
         }
         if (!g_expectedLoad.empty() && coop::IsDue(now, g_expectLoadUntil))
         {
@@ -279,7 +281,7 @@
         g_loadAsk.open = false;
         LOG_INFO("Saves: %s loading \"%s\" for everyone", answer == 1 ? "yes to" : "no to", g_loadAsk.save.c_str());
         if (answer == 1)
-            game::RunConsoleLine(("load \"" + g_loadAsk.save + "\"").c_str());
+            LoadAtNextFrame(g_loadAsk.save);
         else
             g_coop.RefuseLoad(g_loadAsk.playerId);
     }
@@ -342,4 +344,18 @@
         g_coop.AskHostToLoad(hostSave);
         game::Notify(("Asking " + g_coop.NameOf(0) + " to load this save for everyone...").c_str());
         return false;
+    }
+
+    void LoadAtNextFrame(const std::string& save)
+    {
+        g_loadNextFrame = save;
+    }
+
+    void StartQueuedLoad()
+    {
+        if (g_loadNextFrame.empty())
+            return;
+        std::string save;
+        save.swap(g_loadNextFrame);
+        game::RunConsoleLine(("load \"" + save + "\"").c_str());
     }

@@ -1,6 +1,7 @@
 // New Vegas Co-op by Zyrcxies (https://github.com/Zyrcxies/NewVegasCoop). Reusing this code? See LICENSE: credit and the same license are required.
 
 #include "coop/coop.h"
+#include "log.h"
 #include "coop/objects.h"
 #include "coop/activator_uses.h"
 #include "coop/greetings.h"
@@ -24,12 +25,14 @@
 #include "coop/steer.h"
 #include "coop/chat_history.h"
 #include "coop/talk_log.h"
+#include "coop/rtm_ini.h"
 #include "config.h"
 #include "coop/item_stacks.h"
 #include "coop/gear_lockers.h"
 #include "coop/given_rounds.h"
 #include "coop/inventory_gate.h"
 #include "coop/holds.h"
+#include "coop/container_guard.h"
 #include "coop/far_area.h"
 #include "coop/npc_share.h"
 #include "coop/party_perks.h"
@@ -93,6 +96,14 @@ namespace
         return port == 27960 ? 27961 : port;
     }
     const uint16_t kTestPort = TestPort();
+}
+
+TEST(death_load_holds_our_world_work)
+{
+    CHECK(coop::DeathLoadMayCome(1) && coop::DeathLoadMayCome(2));
+    CHECK(!coop::DeathLoadMayCome(0));
+    CHECK(!coop::DeathLoadMayCome(3) && !coop::DeathLoadMayCome(6));
+    CHECK(!coop::DeathLoadMayCome(-1));
 }
 
 TEST(hello_round_trip)
@@ -698,6 +709,9 @@ TEST(a_heal_counts_the_givers_medicine_and_fast_metabolism)
     CHECK(about(coop::HealCorrection(coop::kStimpak, 65, false, 15, false), 30));
     CHECK(about(coop::HealCorrection(coop::kStimpak, 15, false, 65, true), 39 - 82.8f));
     CHECK(about(coop::HealCorrection(coop::kStimpak, 40, true, 40, true), 0));
+    CHECK(about(coop::HealAmount(coop::kStimpak, 15, false, true), 26));
+    CHECK(about(coop::HealAmount(coop::kSuperStimpak, 100, true, true), 144));
+    CHECK(about(coop::HealCorrection(coop::kStimpak, 65, false, 15, false, true), 20));
     CHECK(coop::HealAmount(0x0001519E, 50, false) == 0 && !coop::IsHealItem(0x0001519E));
 }
 
@@ -1060,8 +1074,16 @@ TEST(levelled_npcs_carry_the_hosts_roll)
     CHECK(coop::CompareRolls(0x14F3FD, 0x14F3FD) == RollMatch::Same);
     CHECK(coop::CompareRolls(0, 0x157B25) == RollMatch::Unknown);
     CHECK(coop::CompareRolls(0x14F3FD, 0) == RollMatch::Unknown);
-    CHECK(coop::MakeCopyFrom(0x159608, 0x14F3FD) == 0x14F3FD);
-    CHECK(coop::MakeCopyFrom(0x159608, 0) == 0x159608);
+    auto recipe = coop::MakeCopyFrom(0x0D7F3C, 0x08D381, true);
+    CHECK(recipe.from == 0x0D7F3C && recipe.withRoll == 0x08D381);
+    recipe = coop::MakeCopyFrom(0x159608, 0x14F3FD, true);
+    CHECK(recipe.from == 0x159608 && recipe.withRoll == 0x14F3FD);
+    recipe = coop::MakeCopyFrom(0x159608, 0x14F3FD, false);
+    CHECK(recipe.from == 0x14F3FD && recipe.withRoll == 0);
+    recipe = coop::MakeCopyFrom(0, 0x14F3FD, true);
+    CHECK(recipe.from == 0x14F3FD && recipe.withRoll == 0);
+    recipe = coop::MakeCopyFrom(0x159608, 0, true);
+    CHECK(recipe.from == 0x159608 && recipe.withRoll == 0);
 
     coop::Coop host, a;
     CHECK(host.Host(kTestPort, "Host"));
@@ -1449,7 +1471,11 @@ TEST(lab_channel_answers_tools_line_by_line)
             uint32_t id;
             std::string line;
             if (lab.TakeCommand(id, line))
+            {
+                if (line == "trigger")
+                    LOG_INFO("Test: the trigger fired");
                 lab.Reply(id, "you said: " + line + "\nand more");
+            }
             Sleep(2);
         }
     });
@@ -1468,6 +1494,26 @@ TEST(lab_channel_answers_tools_line_by_line)
     CHECK(ask(std::string(1500, 'x')) == "refused: line too long");
     CHECK(ask("bad\x01line") == "refused: control characters");
     CHECK(ask("after") == "you said: after | and more");
+    CHECK(ask("trigger") == "you said: trigger | and more");
+    CHECK(ask("waitfor \"trigger fired\" 2000").rfind("found after ", 0) == 0);
+    std::thread later([] { Sleep(200); LOG_INFO("Test: a later line"); });
+    std::string waited = ask("waitfor \"a later line\" 5000");
+    later.join();
+    CHECK(waited.rfind("found after ", 0) == 0 && waited.find("Test: a later line") != std::string::npos);
+    CHECK(ask("status") == "you said: status | and more");
+    CHECK(ask("waitfor \"trigger fired\" 150").rfind("timed out after ", 0) == 0);
+    CHECK(ask("waitfor \"no end 100").find("no closing quote") != std::string::npos);
+    CHECK(ask("waitfor x y").find("isn't a number") != std::string::npos);
+    CloseHandle(tool);
+    LOG_INFO("Test: logged with no tool there");
+    tool = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    for (int i = 0; i < 100 && tool == INVALID_HANDLE_VALUE; ++i)
+    {
+        Sleep(10);
+        tool = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    }
+    CHECK(tool != INVALID_HANDLE_VALUE);
+    CHECK(ask("waitfor \"with no tool there\" 2000").rfind("found after ", 0) == 0);
     CloseHandle(tool);
     done = true;
     game.join();
@@ -1512,6 +1558,47 @@ TEST(fake_lag_holds_messages_back_in_order)
     lossy.Push(1000, Q::Kind::Reliable, 2);
     CHECK(lossy.Size() == 1);
     CHECK(!lossy.Pop(1149, v) && lossy.Pop(1150, v) && v == 2);
+}
+
+TEST(fake_lag_switched_on_a_running_queue_keeps_order)
+{
+    using Q = LagQueue<int>;
+    int v = 0;
+    Q q(FakeLag{400, 0, 0});
+    q.Push(1000, Q::Kind::Reliable, 1);
+    q.SetLag(FakeLag{});
+    q.Push(1001, Q::Kind::Reliable, 2);
+    q.Push(1001, Q::Kind::Unreliable, 3);
+    CHECK(q.Pop(1001, v) && v == 3);
+    CHECK(!q.Pop(1199, v));
+    CHECK(q.Pop(1200, v) && v == 1 && q.Pop(1200, v) && v == 2);
+    q.SetLag(FakeLag{100, 0, 0});
+    q.Push(2000, Q::Kind::Reliable, 4);
+    CHECK(!q.Pop(2049, v) && q.Pop(2050, v) && v == 4);
+    q.SetLag(FakeLag{0, 0, 250});
+    q.Push(3000, Q::Kind::Unreliable, 5);
+    CHECK(q.Size() == 0);
+}
+
+TEST(fake_lag_switched_while_playing)
+{
+    coop::Coop host, a;
+    CHECK(host.Host(kTestPort, "Host"));
+    CHECK(a.Join("127.0.0.1", kTestPort, "A"));
+    CHECK(RunUntil({&host, &a}, [&] { return a.GetFriendState() == coop::FriendState::Joined; }));
+    for (net::FakeLag lag : {net::FakeLag{200, 0, 5}, net::FakeLag{}})
+    {
+        a.GetSession().SetFakeLag(lag);
+        host.Attack(2);
+        std::vector<coop::AttackReport> atA;
+        CHECK(RunUntil({&host, &a}, [&] {
+            for (auto& x : a.TakeAttacks()) atA.push_back(x);
+            return !atA.empty();
+        }));
+        CHECK(atA.size() == 1 && atA[0].shots == 2);
+    }
+    a.Stop();
+    host.Stop();
 }
 
 TEST(friends_with_bad_internet_still_join_and_play)
@@ -2126,6 +2213,41 @@ TEST(moves_with_player_counts_only_what_went_between_them)
     CHECK(coop::MovesWithPlayer(boxBefore, {}, none).empty());
     std::vector<ItemCount> quest{{0x15169, 3}};
     CHECK(coop::MovesWithPlayer(boxBefore, boxBefore, quest).empty());
+}
+
+TEST(container_guard_lists_ours_first_without_zeros_or_repeats)
+{
+    std::vector<uint32_t> got = coop::ContainersInUse(0x0017B5B0, {0, 0x000D72AE, 0x0017B5B0, 0x000D72AE}, 8);
+    CHECK(got.size() == 2 && got[0] == 0x0017B5B0 && got[1] == 0x000D72AE);
+    CHECK(coop::ContainersInUse(0, {}, 8).empty());
+    std::vector<uint32_t> many;
+    for (uint32_t i = 1; i <= 20; ++i)
+        many.push_back(i);
+    got = coop::ContainersInUse(0x99, many, coop::ContainerGuard::kMax);
+    CHECK(got.size() == coop::ContainerGuard::kMax && got[0] == 0x99 && got[1] == 1);
+}
+
+TEST(container_guard_holds_only_what_was_set_last)
+{
+    coop::ContainerGuard guard;
+    CHECK(!guard.Holds(0x0017B5B0) && !guard.Holds(0));
+    guard.Set({0x0017B5B0, 0x000D72AE});
+    CHECK(guard.Holds(0x0017B5B0) && guard.Holds(0x000D72AE) && !guard.Holds(0x00123456) && !guard.Holds(0));
+    guard.Set({0x000D72AE});
+    CHECK(!guard.Holds(0x0017B5B0) && guard.Holds(0x000D72AE));
+    guard.Set({});
+    CHECK(!guard.Holds(0x000D72AE));
+    std::atomic<bool> stop{false}, odd{false};
+    std::thread reader([&] {
+        while (!stop)
+            if (guard.Holds(0x0017B5B1))
+                odd = true;
+    });
+    for (int i = 0; i < 20000; ++i)
+        guard.Set(i % 2 ? std::vector<uint32_t>{0x0017B5B0} : std::vector<uint32_t>{0x000D72AE, 0x0017B5B0});
+    stop = true;
+    reader.join();
+    CHECK(!odd);
 }
 
 TEST(friend_container_watch_counts_quick_loot_takes_from_boxes_near_us)
@@ -3626,9 +3748,17 @@ TEST(co_op_balanced_numbers)
         CHECK(std::fabs(game / b.damageToPlayers - jsawyer) < 0.01f);
     }
     CHECK(b.damageByPlayers > 1);
-    CHECK(b.stimpakPerSecond * b.stimpakSeconds == 20);
-    CHECK(b.stimpakSeconds > 6);
-    CHECK(b.superStimpakPerSecond * b.superStimpakSeconds < 60);
+    for (const coop::HealEffect& e : coop::kHealEffects)
+    {
+        CHECK((e.seconds == 0) == (e.gameSeconds == 0));
+        if (e.seconds == 0)
+            CHECK(e.health * 3 == e.gameHealth * 2);
+        else
+            CHECK(e.health * e.seconds < e.gameHealth * e.gameSeconds);
+    }
+    CHECK(coop::kHealEffects[0].health == 4 && coop::kHealEffects[0].seconds == 5);
+    CHECK(coop::kHealEffects[1].health == 5 && coop::kHealEffects[1].seconds == 5);
+    CHECK(coop::kHealEffects[2].health == 20 && coop::kHealEffects[3].health == 24);
     CHECK(coop::DamageTaken(10, true) == 20 && coop::DamageTaken(10, false) == 10);
     CHECK(std::fabs(2 * b.headshotMult - 3) < 0.01f && b.limbMult < 1);
 }
@@ -4332,6 +4462,7 @@ TEST(mod_differences_are_found_and_described)
     d = coop::CompareMods(host, mine);
     CHECK(d.Blocks() && !d.orderDiffers);
     CHECK(d.different == std::vector<std::string>{"Cool Mod.esp"});
+    CHECK(d.differentHow == std::vector<std::string>{"same size, other contents"});
     CHECK(d.missing == std::vector<std::string>{"Cool Mod - Main.bsa"});
     CHECK(d.extra == std::vector<std::string>{"Mine.esp"});
     CHECK(d.missingDlls == std::vector<std::string>{"jip_nvse.dll"});
@@ -4342,8 +4473,23 @@ TEST(mod_differences_are_found_and_described)
     CHECK(coop::DescribeForLog(d).size() == 4);
 
     mine = SomeMods();
-    mine[0].size = 101;
-    CHECK(coop::CompareMods(host, mine).different == std::vector<std::string>{"FalloutNV.esm"});
+    mine[0].size = 1234567;
+    d = coop::CompareMods(host, mine);
+    CHECK(d.different == std::vector<std::string>{"FalloutNV.esm"});
+    CHECK(coop::DescribeForScreen(d, "Alex").find(
+        "Different version: FalloutNV.esm (the host's is 100 bytes, yours 1,234,567 bytes)") != std::string::npos);
+    CHECK(coop::DescribeForLog(d) == std::vector<std::string>{
+        "different version: FalloutNV.esm (the host's is 100 bytes, yours 1,234,567 bytes)"});
+
+    mine = SomeMods();
+    mine[4].size = 8000;
+    CHECK(!coop::CompareMods(host, mine).Any() && coop::ModsFingerprint(host) == coop::ModsFingerprint(mine));
+    mine.erase(mine.begin() + 4);
+    CHECK(coop::CompareMods(host, mine).missing == std::vector<std::string>{"Fallout - Meshes.bsa"});
+    CHECK(coop::ModsFingerprint(host) != coop::ModsFingerprint(mine));
+    mine = SomeMods();
+    mine[3].hash.fill(1);
+    CHECK(coop::CompareMods(host, mine).different == std::vector<std::string>{"Cool Mod - Main.bsa"});
 
     mine = SomeMods();
     std::swap(mine[1], mine[2]);
@@ -4404,8 +4550,38 @@ TEST(the_mod_scan_finds_what_the_game_loads)
         CHECK(mods[4].name == "jip_nvse.dll" && mods[4].kind == net::ModKind::Dll && mods[4].hashed);
     }
     CHECK(GetFileAttributesA(cache.c_str()) != INVALID_FILE_ATTRIBUTES);
+    auto readAll = [](const std::string& path)
+    {
+        std::string text;
+        FILE* f = nullptr;
+        if (fopen_s(&f, path.c_str(), "rb") == 0 && f)
+        {
+            char b[4096];
+            size_t n;
+            while ((n = std::fread(b, 1, sizeof(b), f)) > 0)
+                text.append(b, n);
+            std::fclose(f);
+        }
+        return text;
+    };
+    std::string cached = readAll(cache);
     coop::ModList again = coop::ScanMods(data, {"FalloutNV.esm", "Cool Mod.esp"}, cache, "nvcoop.dll");
     CHECK(coop::ModsFingerprint(again) == coop::ModsFingerprint(mods) && !coop::CompareMods(mods, again).Any());
+    CHECK(readAll(cache) == cached);
+
+    {
+        WIN32_FILE_ATTRIBUTE_DATA before{};
+        GetFileAttributesExA((data + "Cool Mod.esp").c_str(), GetFileExInfoStandard, &before);
+        write(data + "Cool Mod.esp", "xyz");
+        HANDLE h = CreateFileA((data + "Cool Mod.esp").c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, 0, nullptr);
+        SetFileTime(h, nullptr, nullptr, &before.ftLastWriteTime);
+        CloseHandle(h);
+        coop::ModList edited = coop::ScanMods(data, {"FalloutNV.esm", "Cool Mod.esp"}, cache, "nvcoop.dll");
+        CHECK(edited.size() == 5 && edited[1].size == 3 && HexOf(edited[1].hash) ==
+            "3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbf1e77a6fa16c3c9282");
+        write(data + "Cool Mod.esp", "abc");
+    }
 
     write(data + "TaleOfTwoWastelands.esm", "ttw");
     write(data + "TaleOfTwoWastelands - Main.bsa", "fallout 3's");
@@ -7968,4 +8144,42 @@ TEST(chat_panel_preview_is_as_big_as_the_panel_gets)
     CHECK(preview.size() <= coop::kChatPanelMostRows);
     for (const coop::ChatPanelRow& row : preview)
         CHECK(row.text == coop::CleanFeedText(row.text) && row.alpha == 1.0f);
+}
+
+static const char kFreshRtmIni[] =
+    "[Main]\r\n; Hardcore needs don't update in MenuMode\r\nbNoHardcoreInMenus=1\r\n\r\n"
+    "[Menus]\r\n; Dialogue pauses the game\r\nbPauseDialogue=1\r\n\r\nbPausePipBoy=0\r\nbPauseVATS=0\r\n"
+    "; Terminal menu pauses the game\r\nbPauseComputerMenu=1\r\nbPauseCompanionWheel=0\r\n\r\n"
+    "[Backgrounds]\r\nbBlurBackgroundContainers=1\r\n";
+
+TEST(rtm_fresh_install_pauses_conversations_and_terminals)
+{
+    std::vector<std::string> on = coop::RtmPausingMenus(kFreshRtmIni);
+    CHECK((on == std::vector<std::string>{"bPauseComputerMenu", "bPauseDialogue"}));
+    CHECK(coop::RtmMenusInWords(on) == "terminals and conversations");
+}
+
+TEST(rtm_fix_turns_off_only_the_pausing_keys)
+{
+    const std::string fixed = coop::RtmTurnOffPausing(kFreshRtmIni);
+    std::string expected = kFreshRtmIni;
+    expected.replace(expected.find("bPauseDialogue=1"), 16, "bPauseDialogue=0");
+    expected.replace(expected.find("bPauseComputerMenu=1"), 20, "bPauseComputerMenu=0");
+    CHECK(fixed == expected);
+    CHECK(coop::RtmPausingMenus(fixed).empty());
+    CHECK(coop::RtmTurnOffPausing(fixed) == fixed);
+}
+
+TEST(rtm_ini_read_as_real_time_menus_reads_it)
+{
+    const char* ini = "\xEF\xBB\xBF[ menus ]\nBPAUSEVATS = true \nbPauseBarter=On\nbPausePipBoy=yes\n"
+        "bPauseContainers=off\nbPauseDialogue=1\nbPauseDialogue=0\nbPauseRecipeMenu=\nbPauseLockPickMenu=2\n"
+        ";bPauseComputerMenu=1\n[Other]\nbPauseServiceRepair=1";
+    CHECK((coop::RtmPausingMenus(ini) == std::vector<std::string>{"bPauseBarter", "bPausePipBoy", "bPauseVATS"}));
+    CHECK(coop::RtmTurnOffPausing(ini) == "\xEF\xBB\xBF[ menus ]\nBPAUSEVATS = 0 \nbPauseBarter=0\nbPausePipBoy=0\n"
+        "bPauseContainers=off\nbPauseDialogue=0\nbPauseDialogue=0\nbPauseRecipeMenu=\nbPauseLockPickMenu=2\n"
+        ";bPauseComputerMenu=1\n[Other]\nbPauseServiceRepair=1");
+    CHECK(coop::RtmPausingMenus("").empty());
+    CHECK(coop::RtmTurnOffPausing("").empty());
+    CHECK(coop::RtmMenusInWords({"bPausePipBoy", "bPauseBarter", "bPauseVATS"}) == "the Pip-Boy, trading and VATS");
 }

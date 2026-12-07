@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.1.13
+- 0.1.12 players can still join 0.1.13 games, but everyone should update: each fix works only on the games that
+  have it.
+- Fixed: Co-op balanced now makes Stimpaks and Super Stimpaks weaker in normal play too, not only in Hardcore:
+  a Stimpak heals 20 (24 with Fast Metabolism), a Super Stimpak 40 (48). In Hardcore a Stimpak heals 4 a second for
+  5 s, so the Medicine skill now adds to it from Medicine 25 instead of only from 50. Medicine still makes them
+  stronger, as in the game (Rad-Away is unchanged).
+- Fixed: ping icons. The 0.1.12 download left out the pictures for the ping marks; they're in the download again.
+- New: if Real Time Menus is set to pause conversations or terminals (as it is when freshly installed), the main
+  menu offers to turn that off, since co-op needs the world running there. "Fix it for me" changes the setting;
+  "Not now" leaves it.
+- Fixed: joining could say a mod file "differs" after you copied your friend's identical file. The mod check
+  trusted an old reading of the file when its size and date were unchanged; now it reads it again. When files do
+  differ, the message says how (each file's size, or "same size, other contents"), and a different load order
+  says the game sorts plugins by their files' dates, not by plugins.txt.
+- Fixed: the game's own archives (its .bsa files, the add-ons' too) no longer count as "different version" when a
+  tool such as Vanilla BSAs Patcher or FNV BSA Decompressor has rewritten them. They hold only art and sound, so
+  they're compared by name now. The game's .esm files still have to match.
+- Fixed: NPCs no longer take things out of a box or body a player has open. The game keeps running in menus, so
+  in Primm's Bison Steve hotel a convict could swap his gun for Lucky while you looked at the safe.
+- Fixed: the host's game could crash just after a game over loaded the last save (or after loading another save made
+  in co-op, while playing co-op) when enemies in that save were fighting another player's character. Those fights are now stopped as the
+  save loads; the enemies pick a new target right away.
+- Fixed: a friend's game could crash as it loaded the host's save after a game over, when NPCs were moving
+  around it at that moment. The friend's load now starts a frame later, once the game has finished moving them.
+- Fixed: the host's game could crash as it loaded the last save after a game over, the same way. While the host's
+  character is dying, co-op now leaves the other players' characters still until the save has loaded.
+
 ## 0.1.12
 - Everyone needs 0.1.12 to play together.
 - New: go your own way. A door (or the Co-op Teleporter) now takes only the player who uses it, so friends can be

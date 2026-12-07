@@ -57,6 +57,10 @@ namespace coop
     constexpr uint32_t kBleedOutMs = 30000;
     constexpr float kReviveDistance = 600;
     constexpr float kReviveHealth = 0.3f;
+    inline bool DeathLoadMayCome(int lifeState)
+    {
+        return lifeState == 1 || lifeState == 2;
+    }
     constexpr float kTeleportDistance = 3000;
     constexpr float kSamePlaceDistance = 1500;
     constexpr uint32_t kTravelCooldownMs = 5000;

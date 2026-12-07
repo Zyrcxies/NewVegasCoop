@@ -208,6 +208,60 @@ namespace game
         return Place(base);
     }
 
+    namespace
+    {
+        bool IsLevelledList(const TESForm* f)
+        {
+            return f && (f->typeID == kFormType_TESLevCreature || f->typeID == kFormType_TESLevCharacter);
+        }
+        bool IsActorBaseForm(const TESForm* f)
+        {
+            return f && (f->typeID == kFormType_TESNPC || f->typeID == kFormType_TESCreature);
+        }
+        std::map<std::pair<uint32_t, uint32_t>, uint32_t> g_levelledBases;
+    }
+
+    bool TakesFromLevelledList(uint32_t baseId)
+    {
+        TESForm* form = LookupForm(baseId);
+        for (int depth = 0; depth < 8 && IsActorBaseForm(form); ++depth)
+        {
+            form = static_cast<TESActorBase*>(form)->baseData.templateActor;
+            if (IsLevelledList(form))
+                return true;
+        }
+        return false;
+    }
+
+    uint32_t LevelledBaseFor(uint32_t baseId, uint32_t rolledId)
+    {
+        TESForm* base = LookupForm(baseId);
+        TESForm* rolled = LookupForm(rolledId);
+        if (!IsActorBaseForm(base) || !rolled || rolled->typeID != base->typeID || !TakesFromLevelledList(baseId))
+            return 0;
+        auto key = std::make_pair(baseId, rolledId);
+        auto it = g_levelledBases.find(key);
+        if (it != g_levelledBases.end())
+        {
+            TESForm* built = LookupForm(it->second);
+            if (built && built->typeID == base->typeID && static_cast<TESActorBase*>(built)->baseData.templateActor == rolled)
+                return it->second;
+            g_levelledBases.erase(it);
+        }
+        auto build = reinterpret_cast<TESActorBase*(__cdecl*)(TESActorBase*, TESActorBase*)>(addr::kBuildLevelledBase);
+        TESActorBase* made = build(static_cast<TESActorBase*>(base), static_cast<TESActorBase*>(rolled));
+        if (!made || made->typeID != base->typeID)
+            return 0;
+        TESForm* listWas = made->baseData.templateActor;
+        made->baseData.templateActor = rolled;
+        const char* name = made->fullName.name.m_data;
+        LOG_INFO("Levelled: built %08X \"%s\" from %08X with the roll %08X (template flags %04X; its template was "
+            "%08X, now the roll)", made->refID, name ? name : "", baseId, rolledId, made->baseData.templateFlags,
+            listWas ? listWas->refID : 0);
+        g_levelledBases[key] = made->refID;
+        return made->refID;
+    }
+
         void SetName(String& s, const char* name)
         {
             size_t len = 0;
@@ -2695,6 +2749,37 @@ namespace game
             g_scripts->CallFunctionAlt(g_stopFighting, ref, 0);
     }
 
+    std::vector<uint32_t> StopFightsWithNoTarget(int& fighting, int& forced, const std::vector<uint32_t>& noOne)
+    {
+        fighting = forced = 0;
+        std::vector<uint32_t> stopped;
+        std::vector<TESObjectREFR*> actors;
+        NearbyActors(actors);
+        for (TESObjectREFR* ref : actors)
+        {
+            if (ref == Player())
+                continue;
+            using Fn = uint8_t*(__thiscall*)(TESObjectREFR*);
+            auto get = reinterpret_cast<Fn>((*reinterpret_cast<void***>(ref))[process::kVtblCombatController / 4]);
+            uint8_t* controller = get(ref);
+            if (!controller)
+                continue;
+            ++fighting;
+            const TESForm* target = At<const TESForm*>(controller, process::kCombatTarget);
+            bool gone = !target || std::find(noOne.begin(), noOne.end(), target->refID) != noOne.end();
+            if (!gone || At<uint8_t>(controller, process::kCombatStopping))
+                continue;
+            StopFighting(ref);
+            stopped.push_back(ref->refID);
+            if (!At<uint8_t>(controller, process::kCombatStopping))
+            {
+                controller[process::kCombatStopping] = 1;
+                ++forced;
+            }
+        }
+        return stopped;
+    }
+
     namespace
     {
         bool SetBaseEssential(TESForm* form, bool on)
@@ -3337,8 +3422,8 @@ namespace game
             {"iXPRewardKillOpponentVeryEasy"}, {"iXPRewardKillOpponentEasy"}, {"iXPRewardKillOpponentAverage"},
             {"iXPRewardKillOpponentHard"}, {"iXPRewardKillOpponentVeryHard"}, {"iXPRewardKillNPCVeryEasy"},
             {"iXPRewardKillNPCEasy"}, {"iXPRewardKillNPCAverage"}, {"iXPRewardKillNPCHard"}, {"iXPRewardKillNPCVeryHard"}};
-        struct TunedEffect { uint32_t item; int magnitude = -1, duration = -1; };
-        TunedEffect g_tunedEffects[] = {{ids::kStimpak}, {ids::kSuperStimpak}};
+        int g_healEffectsRead[sizeof(coop::kHealEffects) / sizeof(coop::kHealEffects[0])] = {};
+        bool g_balanceOn = false;
 
         struct PartMult { TESForm* list; int part; float original; };
         std::vector<PartMult> g_partMults;
@@ -3530,13 +3615,13 @@ namespace game
                 kitLists.size(), g_styles.size());
         }
 
-        int EffectTrait(uint32_t item, int trait, int value)
+        int EffectTrait(uint32_t item, int effect, int trait, int value)
         {
             NVSEArrayVarInterface::Element result;
             TESForm* form = LookupForm(item);
             if (!g_effectTrait || !form || !Player() ||
-                !g_scripts->CallFunction(g_effectTrait, Player(), nullptr, &result, 4, form, 0u,
-                    static_cast<uint32_t>(trait), static_cast<uint32_t>(value)))
+                !g_scripts->CallFunction(g_effectTrait, Player(), nullptr, &result, 4, form,
+                    static_cast<uint32_t>(effect), static_cast<uint32_t>(trait), static_cast<uint32_t>(value)))
                 return -1;
             return static_cast<int>(result.GetNumber());
         }
@@ -3556,12 +3641,22 @@ namespace game
                 if (!t.read)
                     LOG_WARN("Balance: couldn't read %s (%s)", t.name, value.c_str());
             }
-        for (TunedEffect& e : g_tunedEffects)
-            if (e.magnitude < 0)
+        for (size_t i = 0; i < sizeof(coop::kHealEffects) / sizeof(coop::kHealEffects[0]); ++i)
+        {
+            if (g_healEffectsRead[i])
+                continue;
+            const coop::HealEffect& e = coop::kHealEffects[i];
+            int health = EffectTrait(e.item, e.index, 0, -1), seconds = EffectTrait(e.item, e.index, 2, -1);
+            if (health < 0 || seconds < 0)
             {
-                e.magnitude = EffectTrait(e.item, 0, -1);
-                e.duration = EffectTrait(e.item, 2, -1);
+                LOG_WARN("Balance: couldn't read %08X's effect %d yet; tried again next time", e.item, e.index);
+                continue;
             }
+            g_healEffectsRead[i] = health == e.gameHealth && seconds == e.gameSeconds ? 1 : 2;
+            if (g_healEffectsRead[i] == 2)
+                LOG_WARN("Balance: %08X's effect %d heals %d for %d s, not the game's %d for %d (another mod?): "
+                    "left alone", e.item, e.index, health, seconds, e.gameHealth, e.gameSeconds);
+        }
         for (const Tuned& t : g_tuned)
         {
             if (!t.read)
@@ -3632,27 +3727,32 @@ namespace game
             else
                 *reinterpret_cast<int16_t*>(c.count) = static_cast<int16_t>(count);
         }
-        for (const TunedEffect& e : g_tunedEffects)
+        int healsSet = 0;
+        for (size_t i = 0; i < sizeof(coop::kHealEffects) / sizeof(coop::kHealEffects[0]); ++i)
         {
-            if (e.magnitude < 0 || e.duration < 0)
+            const coop::HealEffect& e = coop::kHealEffects[i];
+            if (g_healEffectsRead[i] != 1)
                 continue;
-            bool super = e.item == ids::kSuperStimpak;
-            int magnitude = !balance ? e.magnitude : super ? balance->superStimpakPerSecond : balance->stimpakPerSecond;
-            int duration = !balance ? e.duration : super ? balance->superStimpakSeconds : balance->stimpakSeconds;
-            EffectTrait(e.item, 0, magnitude);
-            EffectTrait(e.item, 2, duration);
+            EffectTrait(e.item, e.index, 0, balance ? e.health : e.gameHealth);
+            EffectTrait(e.item, e.index, 2, balance ? e.seconds : e.gameSeconds);
+            ++healsSet;
         }
+        g_balanceOn = balance != nullptr;
         SetLevelUpBalance(balance);
-        LOG_INFO("Balance: %s (damage to players x%.2f, by players x%.2f, carry weight %.0f, Stimpak %d/s for %d s, "
+        LOG_INFO("Balance: %s (damage to players x%.2f, by players x%.2f, carry weight %.0f, Stimpak %d at once and "
+            "%d/s for %d s in Hardcore (%d heal effects set), "
             "skill points a level %d + half of Intelligence, kill XP x%.2f, ammo worth x%.1f and found x%.2f)",
             balance ? "co-op balanced" : "the game's own", balance ? balance->damageToPlayers : 1.0f,
             balance ? balance->damageByPlayers : 1.0f, balance ? balance->carryWeightBase : g_tuned[10].original,
-            balance ? balance->stimpakPerSecond : g_tunedEffects[0].magnitude,
-            balance ? balance->stimpakSeconds : g_tunedEffects[0].duration,
+            balance ? coop::kHealEffects[2].health : coop::kHealEffects[2].gameHealth,
+            balance ? coop::kHealEffects[0].health : coop::kHealEffects[0].gameHealth,
+            balance ? coop::kHealEffects[0].seconds : coop::kHealEffects[0].gameSeconds, healsSet,
             balance ? balance->skillPointsBase : coop::kGameSkillPointsBase, balance ? balance->killXpMult : 1.0f,
             balance ? balance->ammoValueMult : 1.0f, balance ? balance->ammoFindKept : 1.0f);
         return true;
     }
+
+    bool BalanceOn() { return g_balanceOn; }
 
     bool KeyDown(int key)
     {

@@ -24,6 +24,7 @@ namespace
     bool g_console = false;
     char g_path[MAX_PATH] = "";
     std::atomic<int> g_minLevel{static_cast<int>(LogLevel::Debug)};
+    std::atomic<Log::LineHook> g_lineHook{nullptr};
     constexpr size_t kMaxPending = 20000;
 
     const char* LevelName(LogLevel level)
@@ -108,6 +109,11 @@ void Log::SetLevel(LogLevel level)
     g_minLevel = static_cast<int>(level);
 }
 
+void Log::SetLineHook(LineHook hook)
+{
+    g_lineHook = hook;
+}
+
 void Log::Flush()
 {
     WriteWaiting();
@@ -133,6 +139,8 @@ void Log::Write(LogLevel level, const char* fmt, ...)
     char line[1100];
     std::snprintf(line, sizeof(line), "%02d:%02d:%02d.%03d %s %s\n", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
         LevelName(level), message);
+    if (LineHook hook = g_lineHook)
+        hook(message);
 
     {
         std::lock_guard lock(g_mutex);
